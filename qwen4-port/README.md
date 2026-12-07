@@ -1,0 +1,391 @@
+# qwen4-port：在海光版 SGLang 0.5.18 上跑 Qwen4-35B-A3B（移植 + 内核优化）
+
+> 状态（2026-12-07）：**真权重在 4 张 K100_AI（gfx928，TP=4）上跑通并做完验收**，之后又做了七轮解码内核优化（第 8~14 条），外加两处修正（第 15 条：取消请求不再打死调度进程；第 16 条：索引器 top-k 的输出定序，长上下文贪心解码可复现）。
+> gsm8k 100 题：当前这版（33 个文件）原始分 97（人工复核 99，179.1 tok/s；第 14 条那版 97 / 99；第 13 条那版也是 97 / 99）；中间三版是 97 / 99、95 / 97、97 / 99（第 10 条、第 11 条、第 11+12 条那版）；第 9 条那版跑了两个种子 96 / 97（复核 97 / 99）；同机对照的 Qwen3.8-27B 同题 96 / 98（复核 97~99）。验收版 98。
+> agent 真实调用记录抽样 5 条（含 2 条带图片）内容和格式人工看过没问题（验收版上看的那次是逐条并排对比的；之后每加一轮都重抽 5 条看过，只有第 11、12 条这两轮没有单独抽，合在 29 文件版里看的；第 14 条那版也是 5 条重新看的；第 15、16 条没有单独重抽）。
+> 64k 输入 4 并发：全部完成 **50.2 s**（输出 512 token；第 13 条那版 52.0 s，第 10 条那版 53.9 s，验收版 66.4 s），8 并发 89.3 s（输出 512 token；第 14 条那版 50.2 / 93.2 s，第 13 条那版 52.0 / 95.1 s，验收版 66.4 / 114.0 s）。4 并发 × 63k 输入 × 2048 输出 80.6 s、8 并发 136.5 s（第 14 条那版 82.1 / 140.2 s）。这些数用的是内部的长对话记录，读者复现不了；用合成提示的测法和数见 [../README.md](../README.md) 的"测速"。
+> 只认一个镜像：`harbor.sourcefind.cn:5443/hcu/admin/base/custom:sglang0.5.18-ubuntu22.04-dtk2604-py3.10-20260921-qwen3.8flashnext`。
+
+## 它做十六件事
+
+1. **Qwen4 支持**。Qwen4-35B-A3B 的 checkpoint 是 `model_type=qwen4_moe`，上游 SGLang 靠未合并的
+   [PR #55182](https://github.com/sgl-project/sglang/pull/55182) 认它；海光版没有这个 PR，但已经有 Qwen3.8
+   （同一个模型类 `Qwen4ExpForConditionalGeneration`）。所以把 PR 里 DCU 用得上的部分**手工移到海光版的源码上**：
+   解析器、配置、接口这一部分 15 个文件，约 520 行改动。
+2. **修一个镜像自带的 bug**（和 Qwen4 无关，跑 Qwen3.8 也可能撞上）：QSA 稀疏注意力的 Triton 内核在 gfx928 上
+   申请 67584 字节共享内存，超过硬件上限 65536，**任何一个超过 32 个 token 的请求都会把 4 个调度进程全部打死**。
+   修法见下面"QSA 崩溃"。
+3. **修一个正确性问题**：镜像自带的 hyper-connection 融合内核（`hc_mix_triton.py`）用原子加 + 软件栅栏，求和顺序不固定，
+   同一个提示贪心解码几次结果会漂（每步 80 次调用）。换成固定顺序的三个普通内核（split-K → 求和 → up；1 行一次约 28 µs，对原来 80 µs）。
+   `SGLANG_HC_MIX_V1=1` 是两内核的上一版（68 µs）。
+4. **解码提速**：MoE GEMM 的调参表（`dcu/moe_configs/`，这张卡上现调的）和解码形状的 `moe_align` 融合内核。
+   纯解码从 c1 30 / c4 95 / c8 165 / c12 218 tok/s 提到 **c1 36.5 / c4 118 / c8 215 / c12 301 tok/s**
+   （快状态，见"性能"；加上第 7 条是 c1 39 / c4 125 / c8 226 / c12 313；再加第 8、9 条是 c1 56 / c4 164 / c8 275 / c12 355；再加第 10 条是 c1 60 / c4 178 / c8 295 / c12 381；再加第 11、12 条是 c1 66 / c4 185 / c8 296 / c12 376；再加第 13 条是 c1 68.7 / c4 210 / c8 329 / c12 420；再加第 14 条是 **c1 70.4 / c4 219 / c8 340 / c12 436**）。
+5. **prefill 提速**：hyper-connection 的 mix 里两个低秩 GEMM 换了干法（`srt/layers/hyperconnection.py`，只对 ≥1024 行生效）。
+   一条 65k 输入的 prefill 从 12.2 s 降到 **11.3 s**；4 并发 × 65k 从 66.4 s 降到 **62.9 s**，8 并发从 114.0 s 降到 **107.1 s**。
+   权重、解码路径、输出数值的量级都没变。想临时用回原来的干法：`SGLANG_HC_MIX_FAST=0`。
+6. **长上下文的 attention 提速**：QSA 的 indexer 每层每块要给每个 query 对全部上下文打一遍分（选 2048 个 token 用），
+   原来走 tilelang 内核，在 gfx928 上上下文一长只有 4~7 TFLOPS。`srt/layers/attention/qsa/mqa.py` 里加了同算法的 Triton 内核
+   （HIP 上自动启用，约 60 TFLOPS）。一条 65k 输入的 prefill 从 11.3 s 降到 **10.2~10.5 s**；4 并发 × 65k 从 62.9 s 降到 **60.8 s**，
+   8 并发从 107.1 s 降到 **104.4 s**。选出来的 token 在"分数接近并列"的名次上可能互换（fp32 舍入差 3e-7），
+   所以输出不会逐 token 相同。开关：`SGLANG_QSA_IDX_FAST=0` 走回 tilelang。indexer 里还去掉了一个同步：
+   每个全注意力层、每个 prefill 块都有的 `positions.max().item()`，换成启动时把 RoPE 缓存一次扩到 `context_length+1`（`qsa_indexer.py`）。
+7. **K/V 的 FP4 舍入换成一个 Triton 内核**（`kernels/ops/quantization/fp4_fake_quant.py`）：Qwen4 的 checkpoint 把 K/V 量化成 FP4 存，
+   推理时要先做一遍"假量化"对齐精度。原来是一长串 torch 小算子（每个块每层 K、V 各一次，一次 0.3~1.4 ms，全是启动开销），
+   现在一个内核 0.06 ms，**结果和 torch 版逐位相同**（含 CUDA graph 里重放）。端到端（同一个包只差开关，两次启动的解码图状态相同）：纯解码 c1 36.8 → 39.2、c4 118.5 → 124.6、
+   c8 216.8 → 226.1 tok/s；单条 65k 的 prefill 10.3~10.4 → 10.0~10.1 s；4 并发 × 65k 60.7 → **58.8 s**，8 并发 104.4 → **100.1 s**。开关：`SGLANG_KV_FP4_FAST=0` 走回 torch 版。
+8. **解码时 MoE 整块融合**（新增 `srt/layers/hcu_small_moe.py`，`srt/models/qwen2_moe.py` 里接线）：行数 ≤16 时，路由 GEMM → topk → `moe_align` →
+   up GEMM（补到 2048 行）→ 激活 → down GEMM → 按权重求和，加上共享专家那一串，一共 16 个内核换成 5 个 Triton 内核（没有原子加，求和顺序固定，
+   但累加顺序和原路径不同，**不逐位相同**）。这张卡上解码图里几乎每个内核都要 5 µs 起步，所以省的是内核数。
+   纯解码 c1 39 → 53 / c4 125 → 158 / c8 226 → 268 / c12 313 → 349 tok/s。
+   同一轮顺带改了四处：mix 的三个内核重写（第 3 条的 28 µs 版）、`moe_align` 解码路径再精简、MoE 激活 silu·mul 换成一个 Triton 内核
+   （`fused_moe.py`）、PLE 的 causal conv 取行不用 ATen 高级索引（`qwen4_exp.py`，gfx928 上每个 8192 块约 150 ms）。
+   4 并发 × 65k 58.8 → 56.1 s，8 并发 100.1 → 98.4 s。开关：`SGLANG_HC_SMALL_MOE=0` 走回原路径，`SGLANG_HC_SMALL_MOE_ROWS` 改行数上限（默认 16）；
+   `SGLANG_MOE_ALIGN_LEAN=0`、`SGLANG_MOE_ACT_TRITON=0` 关掉另外两处。
+9. **hyper-connection 的归一化 + 门控 + combine 融合**（`hyperconnection.py` 接线，内核在 `hc_mix_triton.py` 末尾）：解码时每个块两头原来是一个 JIT 的
+   归一化内核和一个 combine 内核。现在 combine 用**下一个块**的权重，把"相加 + 输出的归一化 + 下一个块的门控"合成一个内核，留给下一个 mix 直接用；
+   下一个 mix 核对是不是自己（同一个张量对象、上一个块认的就是自己），不是就自己算。**认错人只会慢一个内核，不会算错**；第一次跑、
+   对象对不上、块输出不连续、行数超过上限，都走原来的路。每个块从 5 个内核降到 4 个，每步少 82 个。
+   纯解码 c1 53 → 56 / c4 158 → 164 / c8 268 → 275 / c12 349 → 355 tok/s；64k 各档快 0.5~2%（瓶颈在 prefill）。
+   两轮加起来，gsm8k 这类短请求（c4）的输出吞吐 108.7 → 130~136 tok/s。
+   开关：`SGLANG_HC_NORM_GATE=0` 走回原来的两头，`SGLANG_HC_NORM_GATE_ROWS` 改行数上限（默认 32）。
+10. **indexer 的归一化 / RoPE / 写缓存换成融合内核**（`qsa_indexer.py` 里接线，内核是镜像自带的）：每个全注意力层的 indexer 原来走 torch 拆开算的路
+    （index q 的归一化 + RoPE、原始 K 和 RoPE 坐标写进 pending ring、每 4 个 token 一组的压缩：取 4 行 → 求均值 → 归一化 → RoPE → 写压缩缓存），
+    一层这段 45 个小内核。镜像里其实带了两个把这段合成一个的内核（`qsa_index_q_norm_rope_store`、`qsa_index_k_compress_store`），
+    但它们要求 cos/sin 表是 fp32，模型是按 bf16 建的表，所以一直没用上。现在 RoPE 模块上另外挂一份 fp32 的表（数值和 bf16 表相同，表增长时跟着换），
+    解码时 index q 顺便补到 16 个头（这张卡上 tilelang MQA 的要求，补的是 0）。一层这段 **45 → 4 个内核**，解码图里 139 → 44 µs，
+    每步少约 410 个内核；index q、写进 ring 的 K 和 RoPE 坐标、压缩缓存对原路径**逐位相同**（解码 bs1/4/16、不抓图的逐条解码、extend、CUDA graph 里重放）。
+    纯解码 c1 56 → 60 / c2 47 → 53 / c4 164 → 178 / c8 275 → 295 / c12 355 → 381 tok/s；gsm8k 这类短请求（c4）151.8 tok/s；
+    4 并发 × 65k 55.0 → 53.9 s，8 并发 97.9 → 96.7 s（瓶颈在 prefill，所以只快 2%）。开关：`SGLANG_QSA_IDX_FUSED=0` 走回 torch 拆开算的路（只作 A/B）。
+11. **lm_head 的向量内核**（`srt/layers/logits_processor.py`）：解码时词表投影每步一次，1 行输入时库里的 GEMM 一个内核 712 µs
+    （每卡 254 MB 权重，合约 357 GB/s，这张卡的上限是 730 GB/s）。换成向量内核（每个程序读几行权重，一行输入一个 fp32 累加器）397 µs（约 640 GB/s）。
+    纯解码 c1 60.3~60.5 → 61.9 / c4 177~179 → 178.8 / c8 293~297 → 296.1 tok/s，c2 / c12 / c16 没变；4 并发 × 65k 53.9 → 53.8 s（瓶颈在 prefill）。
+    gsm8k 95/100（人工复核 97，150.8 tok/s）。**老实说：单独看只快 2% 左右，和启动间的波动差不多大**；留着它主要是因为第 12 条用的是同一个内核。
+    开关：`SGLANG_HC_LM_HEAD_VEC=0` 走回库 GEMM（只作 A/B）。
+12. **小批量线性层的向量内核**（`srt/layers/quantization/unquant.py`）：没量化的线性层解码时一批只有 1~8 行输入，库里的矩阵核吃不满带宽。
+    对量过确实更快的 7 组 (N, K, M)（GDN 的输入投影、各处的 out_proj、PLE 的两个投影、注意力里的几个小投影）改用第 11 条那个内核。
+    1 行输入时每个内核（µs，库 GEMM → 向量内核）：(3072, 2048) 35.9 → 17.8、(2048, 1024) 10.8 → 5.4、(16, 2048) 6.4 → 3.2、
+    (2560, 2048) 18.2 → 14.0、(640, 2048) 14.2 → 4.6、(2048, 2048) 28.2 → 9.2、(8192, 2048) 129.0 → 55.7。
+    表里没有的形状、M > 8、别的 dtype、不连续、带 bias 都照旧走 `F.linear`。形状是开着 `SGLANG_HC_LINEAR_VEC_LOG=1` 从服务日志里数出来的
+    （事先按权重表猜的形状有两个不对）。
+    纯解码 c1 61.9 → 65.8 / c2 53.5 → 55.2 / c4 178.8 → 184.7~187.1 / c8 296.1 → 297~298 tok/s（c12 / c16 没变：批大小 12 / 16 超过行数上限，走不到这个内核）；
+    4 并发 × 65k 53.8 → 53.5 s，8 并发 96.4 → 96.3 s；gsm8k 97/100（复核 99，150.1 tok/s，有一题跑满了 4096 token）。
+    开关：`SGLANG_HC_LINEAR_VEC=0` 走回 `F.linear`（只作 A/B）。数值上累加顺序和库 GEMM 不同，不逐位相同。
+13. **top-k / top-p / min-p 采样融合内核**（新增 `srt/layers/hc_topk_sample.py`，改 `srt/layers/sampler.py`、`srt/sampling/sampling_batch_info.py`）：
+    采样不在 CUDA graph 里，每步在 eager 下做。这个模型的 `generation_config.json` 带 `top_k 20 / top_p 0.95`，所以请求不带采样参数时也走
+    "整行排序 62080 → 累加 → 掩码 → multinomial"，c1 一步 0.37 ms、c4 0.79 ms、c8 1.0 ms 的 CPU 时间，全是小内核的启动开销。
+    换成两个 Triton 内核（每块先取前 20 个候选 → 按原路径的规则依次取 top-k / top-p / min-p → 按逆累积分布抽一个），每步 CPU 42 µs。
+    保留的 token 和原路径**逐个相同**（17 组参数，概率最大差 1.2e-7）。随机数是内核自己的（`tl.rand`，种子 = 固定基数 + 步数，基数由
+    `SGLANG_HC_TOPK_SAMPLE_SEED` 改），所以输出不会和改动前逐 token 相同，分布相同（抽 20000 次对保留分布，最大偏离 2.7 个标准差）。
+    纯解码（同一个包只差开关）：c1 65.7 → 68.7 / c2 53.1 → 58.0~60.4 / c4 185.2 → 210.0~210.3 / c8 295.6 → 328.6~331.9 / c12 376.3 → 420.3~421.2 /
+    c16 274.0 → 297.4~298.2 tok/s（开着的测了两次启动）。gsm8k 这类短请求（c4）墙钟 201.6 → 157.6 s、175.5 tok/s——这一轮平均输出 277 token、
+    上一轮 303，墙钟缩短里有一部分是输出变短，按每 token 算快了约 15%。64k 四档快 1~7%（瓶颈在 prefill）。
+    top_k > 64、定了 `sampling_seed`、带语法约束、要 logprob 或 sampling mask、批超过 64 行，都走原路径。
+    开关：`SGLANG_HC_TOPK_SAMPLE=0`（只作 A/B）。
+14. **稀疏注意力的解码内核**（新增 `srt/layers/hc_sparse_decode.py`，改 `srt/layers/attention/qwen_sparse_attn_backend.py` 里解码的接线）。
+    全注意力层（这个模型 10 层）解码时每个请求只在 indexer 选出的 token 上做注意力，运行时的 topk 是 2048 + 4 − 1 = 2051（不是 2 的幂）。
+    镜像里是把 prefill 的内核按 q_len = 1 复用：每条请求每个 KV 头一个单 warp 的程序，2051 个 key 串行。TP=4 时每卡只有 1 个 KV 头，
+    c4 一共 4 个程序、占 120 个 CU 的 3%，满 2051 个 key 时一层 390 µs、十层 3.9 ms——这是 64k 上下文下解码每步比短请求慢
+    （c4 25 ms 对 19 ms）的头一项，而且循环次数跟有效长度走，所以短请求上它也白花时间（100 个 key 时一层 42 µs）。
+    换成两个 Triton 内核：按 key 分段（32 个 key 一块，程序总数往上凑到 128：批 1 / 2 / 4 / 8 / 12 / 16 分 65 / 33 / 22 / 13 / 8 / 8 段），
+    每段各算各的在线 softmax，再由一个内核按 m / l 合并；下标直接用 `cu_seqlens_k`，不再要相对下标表；段内按实际有效长度循环，有效 key 少就只跑有效的块。
+    cuda graph 里的 GPU 耗时（每层，满 2051 个 key）：批 1 / 2 / 4 / 8 / 12 / 16 = 约 15 / 19 / 27 / 42 / 59 / 72 µs，原路径 357~416 µs；
+    只有 100 个有效 key 时批 1 / 4 / 16 = 15 / 22 / 24 µs，原路径约 42 µs。和原内核的差 1e-3 量级（fp32 累加顺序不同），不逐位相同；
+    没有有效 key 的补位行输出 0（原内核是 NaN）。
+    端到端（和 29 文件版比，各一次启动）：64k 上下文下的解码步 c4 25 → 21.7 ms、c8 35 → 32 ms，所以 4 并发 × 65k × 512 从 52.0 → **50.2 s**、
+    8 并发 95.1 → **93.2 s**，4 并发 × 63k × 2048 从 89.0 → **82.1 s**（92.0 → 99.8 tok/s）、8 并发 147.5 → **140.2 s**（111.1 → 116.9 tok/s）；
+    TTFT 没变（瓶颈在 prefill）。短输入的纯解码 c1 68.7 → 70.4 / c2 58~60 → 61.7 / c4 210 → 219 / c8 329~332 → 340 / c12 420 → 436 tok/s
+    （+2~4%，在启动之间的波动附近，没做同一次启动只差开关的 A/B）；gsm8k 这类短请求（c4）墙钟 157.6 → 154.3 s、175.5 → 177.4 tok/s。
+    fp8 的 K/V、dtype 不一致、一个 KV 头带的 q 头数超过 16 或不是整数、head_dim 不是 2 的幂，都走原路径。
+    开关：`SGLANG_HC_SPARSE_DECODE=0` 用回原路径（只作 A/B）；`SGLANG_HC_SPARSE_DECODE_SPLIT=<n>` 固定最多分几段（只作 A/B）。
+15. **取消请求不再打死调度进程**（`srt/managers/scheduler.py`，+9 行）。镜像的调度进程在两处调用 `_make_abort_req`（请求在分块 prefill 中途被取消、
+    在等待队列里被取消），但这个函数没带进镜像（上游在 `managers/utils.py` 里叫 `make_abort_req`）。客户端一断开就是 NameError，
+    **4 个调度进程全死、服务退出**。补上这个函数（只要 `rid` 和 `finished_reason`；上游版本带的权重版本号字段，这个镜像的 `AbortReq` 没有）。
+    `dcu/abort_check.py` 在服务外面走这两条路径来验。
+16. **索引器 top-k 的输出定序**（`kernels/ops/elementwise/fast_topk.py`）。贪心解码在序列超过约 2052 个 token（512 块）以后，同一个提示连发几遍结果会不一样，
+    查出来两个原因都在这个内核上：
+    (a) `length > k` 时内核用 atomicAdd 抢位置写结果，每行的输出顺序每次都不一样（`fast_topk.cuh` 自己写着 "Output order within a row is unspecified"）；
+    选中的块集合没变，但后面的稀疏注意力按这个顺序逐个累加 key，浮点舍入跟着变。
+    (b) 门槛分数上有并列时（索引器的分数是 relu 以后的和，短序列里一大堆块恰好是 0，514 块里挑 512 块这类）内核随手拿够 k 个，选中的集合本身会变。
+    内核后面加一个 Triton 内核：门槛上没有要挑的并列，就只把下标排成升序；有并列就重扫一遍——比门槛高的全要，和门槛相等的按下标从小到大取够 k 个。
+    结果定成一种：「分数并列时下标小的优先，下标升序，-1 排最后」。
+    实测：2049 个 token 以内全命中连发 8 遍逐位相同，2052 起 8 遍 8 种；2100 个 token 的请求有一行 6 遍里选到 4 种块——修后都逐位相同
+    （`tests/topk_tie_test.py`：17 组形状对 torch 参考 + 连调 30 遍，全过；服务里关图、开图各发 8 遍逐位相同）。
+    代价是每个调用多 7~14 µs、每步 10 次，约占解码一步的 0.5~0.6%；纯解码在波动内（是 wash）。
+    开关：`SGLANG_HC_TOPK_SORT=0` 用回镜像内核的输出（只作 A/B）。
+
+为什么不做三方合并了：海光版的 Qwen3.8 支持是自己 backport 的，和上游不是同一份代码，PR 的补丁块大面积对不上
+（16 个文件里 9 个冲突）。手移之后直接带完整文件更可靠，也不会漏。
+
+## 怎么用
+
+**全部在容器内执行。** 脚本只用标准库；**不要加 `python3 -I`**（隔离模式会挡掉 `PYTHONPATH`）。
+
+```bash
+# 容器的起法见 [../README.md](../README.md)（scripts/run_container.sh）：本目录挂到容器里的 /mydata/qwen4-port，
+#             模型目录只读挂进容器，带上 -e HIP_VISIBLE_DEVICES=<用哪几张卡>，--network=host
+cd /mydata/qwen4-port          # 环境变量镜像里已配好，不 source /opt/dtk/env.sh 也能 import torch
+
+Q4_MODEL_PATH=<模型目录> python3 port.py preflight   # 1) 只读体检；新容器里第一次约 25 分钟、之后约 15 分钟，大头是 24 个模块各起一个进程导一遍；要占一下卡。--static-only 只核对文件，不导入任何东西
+python3 port.py apply                # 2) 备份 + 替换（幂等；重复跑不写文件）
+HIP_VISIBLE_DEVICES=0,1,2,3 MODEL_PATH=<模型目录> bash dcu/start_qwen4.sh --dry-run   # 3) 先看命令
+HIP_VISIBLE_DEVICES=0,1,2,3 MODEL_PATH=<模型目录> bash dcu/start_qwen4.sh            #    再起（端口 30400）
+python3 dcu/validate_qwen4.py --quick                                              # 4) 验收
+
+python3 port.py status               # 随时查：33 个文件各自什么状态
+python3 port.py revert               # 还原成打补丁之前的样子（逐字节）
+```
+
+不想改安装目录（只是试一下）：`python3 port.py overlay` 在 `/tmp/qwen4-overlay` 生成一棵符号链接农场，
+`PYTHONPATH=/tmp/qwen4-overlay` 起服务即可；或者起服务时带 `Q4_OVERLAY=1`。
+
+| 返回码 | 含义 |
+|---|---|
+| 0 | 完成 / 没有阻塞项 |
+| 1 | 有没做成的：`preflight` 有阻塞项；`apply`/`revert` 有文件没处理；`status` 没到 33/33 |
+| 2 | 用法或环境错误（找不到 sglang、`--sglang-root` 不是 sglang 目录、镜像版本不是 0.5.18） |
+
+### apply 怎么决定能不能写
+
+写之前逐个核对已安装文件的 sha256，**全有或全无**（有一个对不上就一个都不写）：
+
+| 已安装文件的状态 | 含义 | `apply` | `revert` |
+|---|---|---|---|
+| `PRISTINE` | 和包里 `base/` 的镜像原文件逐字节相同 | 备份到 `state/backup/` 后替换 | — |
+| `NEW_ABSENT` | 新增文件，位置是空的 | 写入 | — |
+| `PATCHED` | 已经是补丁版 | 跳过 | 还原 |
+| `MODIFIED` | 既不是原文件也不是补丁版：**有人改过** | 拒绝；`--force` 才盖（先备份） | 默认不碰；`--force` 才还原成备份 |
+| `FOREIGN_NEW` | 新增文件的位置上已经有别的东西 | 拒绝；`--force` 才盖（先备份） | 只有是这个包备份过的才还原，否则永远不删 |
+| `MISSING` | 镜像里没有这个文件 | 拒绝；`--force` 才写 | — |
+
+`state/backup/` 丢了也能还原（这时用包里的 `base/`）。**容器重建 = 回到镜像里的原始 sglang，要重新 `apply`。**
+包里的文件改过以后重新 `apply` 会报 `MODIFIED`，确认是自己的改动就加 `--force`。
+
+## 包里有什么
+
+```
+qwen4-port/
+├── port.py        preflight / apply / status / revert / overlay（只用标准库）
+├── selftest.py    本机自测：不需要 DCU、不需要装 sglang。python3 -I selftest.py（48 项）
+├── base/          28 个镜像原文件（从容器里原样拷出来的，sha256 就是"这个镜像"的定义）
+├── files/         33 个手移 / 改好的完整文件（28 个有镜像原文件 + 5 个新增）（路径相对 sglang 包根目录）
+├── tests/         上游 PR 自带的 3 个 Qwen4 单测 + 卡上自检：QSA 内核（`qsa_gfx928_test.py`）、indexer 快速路径（`qsa_idx_fast_test.py`）、
+│                 hc_mix 的确定性（`hc_mix_det_test.py`）和快速路径（`hc_mix_fast_test.py`）、K/V FP4 舍入（`kv_fp4_fast_test.py`）、
+│                 解码路径的 `moe_align` / MoE 激活（`moe_dec_fast_test.py`）、少行数 MoE 融合（`hcu_small_moe_test.py`）、归一化 + 门控（`hc_norm_gate_test.py`）、
+                 indexer 融合内核（`qsa_index_fused_test.py`）、lm_head 向量内核（`lm_head_vec_test.py`）、
+                 小批量线性层向量内核（`linear_vec_test.py`）、采样融合内核（`topk_sample_test.py`）、
+                 稀疏注意力的解码内核（`hc_sparse_decode_test.py`）、索引器 top-k 的排序 / 并列定序（`topk_tie_test.py`）；共 14 个
+├── dcu/
+│   ├── start_qwen4.sh      容器内起服务（默认值 = 验收用的配置）
+│   ├── validate_qwen4.py   起来之后验收（解析器、思考开关、工具调用、长文本找针……）
+│   ├── abort_check.py      取消请求的两条路径不再打死调度进程（第 15 条）
+│   ├── topk_det.py         索引器 top-k 连调 8 遍看输出顺序（排查用）
+│   └── moe_configs/        MoE GEMM 调参表（configs/ 里两张）+ 调参脚本和原始结果
+└── state/         运行后生成：备份。不在包里，revert 靠它
+```
+
+`preflight` 五步：① 版本 + 逐文件核对 + 语法；② 在临时目录生成覆盖层（**不碰安装目录**）；③ 逐个导入 19 个模块并确认
+`qwen4` 已登记到两个解析器里；④ 跑上游单测（跳过 1 个：它断言的 `FunctionCallParser.owns_tool_format()` 海光版没有）；
+⑤ 卡上自检：QSA 内核、indexer 快速路径、hc_mix 的确定性、K/V FP4 舍入、`moe_align` 和 MoE 激活的解码路径、少行数 MoE 融合、归一化 + 门控、indexer 融合内核、lm_head / 线性层的向量内核、采样融合内核、稀疏注意力的解码内核，都和纯 torch / 原实现比，索引器 top-k 的排序 / 并列定序和 torch 参考比，同时确认加载的是补丁版。
+
+## 移植和改了什么
+
+| 文件 | 改动 | 作用 |
+|---|---|---|
+| `srt/configs/qwen4_exp.py`、`srt/utils/hf_transformers/{config,common}.py` | +99 | 新增 `Qwen4Config` / `Qwen4MoeConfig`；认出 `model_type=qwen4 / qwen4_moe` 并映射到 `Qwen4ExpConfig` |
+| `srt/models/qwen4_exp.py` | +64 / −3 | Qwen4 checkpoint 的 K/V FP4 舍入（和官方实现对齐精度）；PLE 的 causal conv 取行不用 ATen 高级索引（gfx928 上它每个 8192 块要约 150 ms，换成普通拷贝，结果相同） |
+| `kernels/ops/quantization/fp4_fake_quant.py` | 新增 | 上面用的 FP4 假量化：torch 版 + 融合的 Triton 内核（HIP + Triton 上自动启用，和 torch 版逐位相同）。`SGLANG_KV_FP4_FAST=0` 用回 torch 版（只作 A/B） |
+| `srt/function_call/qwen4_detector.py` | 新增 1114 行 | Qwen4 工具调用格式解析器 |
+| `srt/function_call/{core_types,function_call_parser,utils}.py` | +59 | 登记解析器、支撑它的类型和工具函数 |
+| `srt/parser/{reasoning_parser,template_detection,template_manager}.py` | +138 | `--reasoning-parser qwen4`、模板探测 |
+| `srt/entrypoints/openai/{protocol,serving_chat,serving_responses}.py` | +200 / −23 | 思考内容、工具调用在 OpenAI 接口上怎么吐 |
+| `srt/layers/attention/qsa/sparse_attn.py` | +20 / −1 | **gfx928 专用内核配置表**（见下） |
+| `srt/layers/attention/qsa/qsa_indexer.py` | +63 / −12 | RoPE 缓存一次扩到 `context_length+1`，去掉每个全注意力层每个 prefill 块的 `positions.max().item()` 同步；**indexer 的归一化 / RoPE / 写缓存换成镜像自带的融合内核**（第 10 条：fp32 的 cos/sin 表、解码 q 补到 16 个头）。`SGLANG_QSA_IDX_FUSED=0` 用回原路径（只作 A/B） |
+| `srt/layers/attention/qsa/mqa.py` | +150 | **indexer 打分换成 Triton 内核**（见"性能"）：8192 行对 2048 / 8192 / 16384 键，tilelang 1.05 / 9.0 / 36 ms → 0.37 / 1.14 / 2.24 ms。只在 HIP + Triton + head_dim 是 2 的幂（≥16）+ 头数 ≤16 时启用；`SGLANG_QSA_IDX_FAST=0` 用回 tilelang（只作 A/B） |
+| `srt/layers/hyperconnection.py` | +209 / −5 | **prefill 用的 mix 换了两个 GEMM 的干法**（行数 ≥1024 时 down 权重用预转成连续布局的副本做 `mm`、up 权重拆 8 批做 `bmm`；`SGLANG_HC_MIX_FAST=0` 用回原路径）；**解码时的归一化 + 门控 + combine 融合**（第 9 条：combine 留给下一个 mix 用，mix 核对是不是自己） |
+| `srt/layers/hc_mix_triton.py` | +552 / −44 | hyper-connection 的 mix：原子加换成固定顺序的三个内核（正确性 + 快）。`SGLANG_HC_MIX_V1=1` 用两内核版，`SGLANG_HC_MIX_ATOMIC=1` 用回原来的内核，`SGLANG_HC_MIX_FUSED=0` 关掉融合路径（都只作 A/B）；文件末尾是归一化 + 门控、combine 的三个内核（第 9 条，`SGLANG_HC_NORM_GATE=0` 关掉） |
+| `srt/layers/hcu_small_moe.py` | 新增 315 行 | **少行数 MoE 整块融合**（第 8 条）。`SGLANG_HC_SMALL_MOE=0` 关掉，`SGLANG_HC_SMALL_MOE_ROWS` 改行数上限（默认 16） |
+| `srt/models/qwen2_moe.py` | +128 | `Qwen2MoeSparseMoeBlock` 里接第 8 条：条件都满足（HIP、≤16 行、topk 8、256 个专家、形状对得上）才走，否则原路径 |
+| `srt/layers/moe/moe_runner/triton_utils/fused_moe.py` | +36 | MoE 激活 silu·mul 换成一个 Triton 内核（2048 行 × 128 列：12 → 3.9 µs）。`SGLANG_MOE_ACT_TRITON=0` 用回原内核 |
+| `srt/layers/logits_processor.py` | +91 | lm_head 的向量内核（第 11 条）。`SGLANG_HC_LM_HEAD_VEC=0` 用回库 GEMM（只作 A/B） |
+| `srt/layers/quantization/unquant.py` | +96 | 小批量线性层的向量内核（第 12 条）：表里的 (N, K, M) 才走。`SGLANG_HC_LINEAR_VEC=0` 用回 `F.linear`，`SGLANG_HC_LINEAR_VEC_LOG=1` 把走过的形状记进日志 |
+| `srt/layers/hc_topk_sample.py` | 新增 239 行 | top-k / top-p / min-p 采样融合内核（第 13 条） |
+| `srt/layers/sampler.py`、`srt/sampling/sampling_batch_info.py` | +114 / −0 | 接第 13 条：非贪心的一步先试融合内核；主机侧多维护一份 top_k 列表（`top_ks_cpu`），跟着 filter / merge 变 |
+| `srt/layers/hc_sparse_decode.py` | 新增 241 行 | 稀疏注意力的解码内核（第 14 条）：分段 + 合并两个 Triton 内核。`SGLANG_HC_SPARSE_DECODE=0` 用回镜像的路径，`SGLANG_HC_SPARSE_DECODE_SPLIT=<n>` 固定最多分几段（都只作 A/B） |
+| `srt/layers/attention/qwen_sparse_attn_backend.py` | +13 | 解码时先试第 14 条的内核，不适用（返回 `None`）走原来的路径 |
+| `srt/managers/scheduler.py` | +9 | 补上镜像里调了却没带进来的 `_make_abort_req`（第 15 条）：请求在分块 prefill 中途 / 等待队列里被取消时调度进程不再 NameError 退出 |
+| `kernels/ops/elementwise/fast_topk.py` | +224 / −1 | **索引器 top-k 的输出定序**（第 16 条）。`SGLANG_HC_TOPK_SORT=0` 用回镜像内核的输出（只作 A/B）；另带排查用的日志 / 存盘钩子（`SGLANG_HC_TOPK_LOG`、`SGLANG_HC_TOPK_LOG_ROWS`、`SGLANG_HC_TOPK_DUMP`，默认都不开） |
+| `srt/layers/moe/moe_runner/triton_utils/moe_align_block_size.py` | +解码专用路径 | `topk_ids.numel() ≤ 512` 时用三个小内核，每层 170 µs 降到 30~80 µs，输出和原实现逐元素相同；更大的（prefill）走原路径。解码路径后来又精简过一次，`SGLANG_MOE_ALIGN_LEAN=0` 用回精简前的 |
+| `dcu/moe_configs/configs/triton_3_6_0/E=256,N=128,device_name=K100_AI{,_down}.json` | 新增 | MoE up / down GEMM 的 tile 配置。启动脚本用 `SGLANG_MOE_CONFIG_DIR` 指过去，不加就不生效 |
+
+MoE 调参表：`dcu/moe_configs/moe_tune.py` 在卡上扫 tile 参数（结果在 `tune_results_{up,down}.json`，各 630 组），
+`moe_pick.py` 按规则选出来写成 sglang 能读的配置文件。小 M（16）在调参器里量不准，保持 sglang 内置的默认值，解码走的就是它；
+所以**这套表主要管 prefill；解码的提速来自 `moe_align`、`hc_mix`、少行数 MoE 融合、归一化 + 门控融合、indexer 融合内核、lm_head / 线性层的向量内核、采样融合内核和稀疏注意力的解码内核**（第 3、8~14 条）；第 15、16 条是修问题，不为提速。
+
+**没移植**（PR 一共 66 个文件）：GDN / attention 后端改动、FP4-KV cache、`paged_experts`、多模态、Blackwell 专属内核、
+`environ.py` 开关。这些都挂在 CUDA / Blackwell 条件后面，DCU 走海光自己的 attention 实现。
+所以这个包让 Qwen4 **能加载、能出结果**，但**不包含上游为 Qwen4 做的 attention 优化**。
+
+## QSA 崩溃（镜像 bug）
+
+- **现象**：服务能起，第一个 >32 token 的请求进来后 4 个调度进程全死，日志里是
+  `triton.runtime.errors.OutOfResources: out of resource: shared memory, Required: 67584, Hardware limit: 65536`，
+  回溯在 `sglang/srt/layers/attention/qsa/sparse_attn.py` 的 `_sparse_gqa_prefill`。
+- **原因**：海光版按设备名选配置表，K100_AI 不叫 "H20"，落到 `_L20_CONFIGS`；这张表里所有 `BLOCK_N=64, stages=2`
+  的条目在 gfx928 上都超限。海光已有的兜底只对 `gfx936` 生效。prefill、带前缀的 prefill、decode 三个路径共用这张表。
+- **修法**：`_get_best_config` 里加一条——`gcnArchName` 是 `gfx928` 就用单独的表 `(16, 1, 1)`（BLOCK_N=16、1 个 warp、1 级流水）。
+- **为什么是 16/1/1**：在卡上扫了 48 种配置，40 种放得下（放不下的正好是 8 种 `BLOCK_N=64 / stages=2`）。16/1/1 在所有长度上都最快，
+  比把原表条目缩小一档（64/8/1、32/8/2）快 2~3 倍：
+
+  | 序列长度 | 16/1/1 | 64/8/1 | 32/8/2 |
+  |---|---|---|---|
+  | 512 | 0.19 ms | 0.64 ms | 0.62 ms |
+  | 4096 | 9.6 ms | 21.4 ms | 22.0 ms |
+  | 16384 | 50 ms | 106 ms | 110 ms |
+
+  数值上两个内核（plain / chunk）都和纯 torch 参考对得上（bf16，max|diff| ≤ 0.016）。
+- 这张表只调了 HQ=16、HKV=2、D=256 这一种形状（Qwen4 / Qwen3.8 用的），别的形状没测。
+
+## 启动
+
+`dcu/start_qwen4.sh` 的默认值**就是真权重验收用的那一套**：
+
+`--tp 4 --dtype bfloat16 --context-length 65536 --mem-fraction-static 0.72 --max-running-requests 16 --trust-remote-code
+--reasoning-parser qwen4 --tool-call-parser qwen4 --page-size 64 --mamba-radix-cache-strategy extra_buffer --disable-custom-all-reduce`，
+**多模态模式**（不带 `--language-model-only`），不开 MTP。环境变量 `HIP_GRAPH_ACCUMULATE_DISPATCH=1`、`HIP_GRAPH_USE_CMD_CACHE=0`
+（海光 Qwen3.8 配方同款）和 `SGLANG_MOE_CONFIG_DIR` 由脚本设。
+
+| 项 | 说明 |
+|---|---|
+| `--trust-remote-code` | **必须**。镜像的 transformers 里没有 Qwen4 的 tokenizer / processor，走的是模型目录自带的代码（`tokenization_qwen4.py`、`processing_qwen4.py`，`tiktoken` 0.14.0 已装）。`TRUST_REMOTE_CODE=0` 关掉 |
+| `--disable-custom-all-reduce` | **必须**。不带的话 decode 的 cuda graph capture 在 aiter 自定义 all-reduce 里 SIGSEGV |
+| 多模态 | 默认开（`Q4_LM_ONLY=0`）。真权重下带图片的请求跑通了（抽样里两条带图）。图片的视觉塔在 TP=4 下算得对不对只有"看懂了截图"这一个旁证 |
+| `--page-size 64`、`--mamba-radix-cache-strategy extra_buffer` | 海光 Qwen3.8 配方里带的，没单独去掉试过 |
+| `HIP_GRAPH_*` 两个环境变量 | 和慢图问题无关（带上也慢、根因没找到），是照生产配方带的；`Q4_GRAPH_ENV=0` 不设 |
+| AMD 配方的 `--disable-radix-cache`、aiter 参数 | 没带，DCU 上没验证 |
+
+- 显存（真权重实测，每卡）：KV 池 789,952 token，建完 KV 池、mamba 缓存和解码图后**每卡还剩约 19 GB**（64 GB 的卡；量的时候其中一张卡上别人占着约 4 GB）。
+  4 条满长（65536）输入占 KV 池的 33%，8 条占 66%。
+- checkpoint 里 39 GiB 的 n-gram（PLE）嵌入表是语言模型第 1 层的一部分，整张摊在卡上（TP=4 每卡约 10 GB，已含在权重里）。
+- **256k 上下文**只在假权重下验过"放得下、不崩"（单条 261,900 token 131 秒；3 条并发 328 秒）。`CONTEXT_LENGTH=262144` 起，真权重下没试。
+
+## 性能
+
+都是一台 4 张 K100_AI 的机器（卡 0-3）、上面这套配置、**不带 MTP** 的数（64k 四档用的是约 63k / 65k token 的长对话提示，输出 `ignore_eos`，关思考）。测法：`/v1/chat/completions`，`ignore_eos`，关思考，tok/s 用 `usage.completion_tokens`。
+
+| 场景 | 结果 |
+|---|---|
+| 纯解码（短输入，512 token） | **c1 71.3 / c2 61.4 / c4 214.3 / c8 331.0 / c12 425.1 tok/s**（一次启动，c16 299.8；第 14 条那版 70.4 / 61.7 / 219 / 340 / 436，c16 303；第 13 条那版两次启动：68.7 / 58.0~60.4 / 210.0~210.3 / 328.6~331.9 / 420.3~421.2，c16 297~298；只关采样内核 65.7 / 53.1 / 185.2 / 295.6 / 376.3，c16 274.0；第 10 条那版两次启动：60.3~60.5 / 53.1 / 177.1~178.9 / 292.8~297.1 / 377.9~383.7，c16 275~276 是慢图；第 10 条之前 c1 56 / c2 47 / c4 164 / c8 275 / c12 355；第 8 条之前 c1 39 / c2 51 / c4 125 / c8 226 / c12 313；验收版 c1 36.5~37 / c4 118~120 / c8 215~218 / c12 298~302） |
+| 单条 65k 输入 | prefill 10.0~10.8 s（33 个文件这次启动 TTFT 9.6 s，第 14 条那版 10.7 s，启动后第一条；≈6.0~6.4k tok/s；只关 FP4 开关 10.3~10.4 s，只关 indexer 开关 11.2~11.5 s，验收版 12.1~12.4 s） |
+| 4 并发 × 65k 输入 × 512 输出 | TTFT 10.6 / 19.8 / 29.1 / 37.2 s；4 条在 **48.3 s** 时全部结束（合计 42.4 tok/s；第 14 条那版 TTFT 11.2 / 20.7 / 30.7 / 39.2，50.2 s / 40.8；第 13 条那版 52.0 s / 39.4；第 13 条之前 53.5 s / 38.3；第 10 条之前 55.0 s / 37.2；第 8 条之前 58.8 s / 34.8；验收版 66.4 s / 30.8） |
+| 4 并发 × 63k 输入 × 2048 输出 | TTFT 10.4 / 19.7 / 28.9 / 36.0 s；4 条在 **80.6 s** 时全部结束（合计 101.6 tok/s；第 14 条那版 TTFT 10.7 / 20.5 / 30.2 / 37.6，82.1 s / 99.8；第 13 条那版 89.0 s / 92.0；第 13 条之前 95.1 s / 86.1；第 10 条那版 97.4 s / 84.1；第 10 条之前 100.5 s / 81.5；第 8 条之前 114.7 s / 71.4；验收版 129.7 s / 63.1） |
+| 8 并发 × 65k 输入 × 512 输出 | TTFT 10.4 ~ 73.2 s（中位 47.7 s）；8 条在 **89.3 s** 时全部结束（合计 45.9 tok/s；第 14 条那版 TTFT 10.7 ~ 77.1 s（中位 50.0），93.2 s / 44.0；第 13 条那版 95.1 s / 43.1；第 13 条之前 96.3 s / 42.5；第 10 条那版 96.7 s / 42.4；第 8 条之前 100.1 s / 40.9；验收版 114.0 s / 35.9） |
+| 8 并发 × 63k 输入 × 2048 输出 | TTFT 10.5 ~ 71.5 s（中位 46.3 s）；8 条在 **136.5 s** 时全部结束（合计 120.0 tok/s；第 14 条那版 TTFT 10.7 ~ 74.7 s（中位 48.3），140.2 s / 116.9；第 13 条那版 147.5 s / 111.1；第 13 条之前 153.2 s / 106.9；第 10 条那版 154.1 s / 106.3；第 10 条之前 157.7 s / 103.9；第 8 条之前 165.1 s / 99.2；验收版 186.4 s / 87.9） |
+| 4 并发 × 61k 输入 × 4096 输出 | TTFT 10.9 / 19.3 / 29.0 / 36.4 s；4 条在 190.1 s 时全部结束（合计 86.2 tok/s；第 7 条时量的，之后七轮没重量；验收版 TTFT 13.0 / 22.9 / 34.2 / 42.6 s，202.5 s / 80.9） |
+
+- **64k 的瓶颈在 prefill**：65k 的输入切成 6 个 8192 的整块加 1 个约 6k 的尾块，整块从 1.45 s 涨到 1.67 s（上下文越长 attention 越贵），
+  请求是一条一条排着做的，所以第 k 个请求的 TTFT ≈ 10k 秒。
+  别人 prefill 的时候已经在解码的请求基本停住，所以同一批请求几乎同时结束。
+- **解码一步的构成**（c1，第 10 条那版量的一次 trace，之后四轮没有重新 profile：一步 1233 个内核含采样、忙 16.35 ms；第 10 条之前 1663 个 / 18.4 ms）：
+  MoE 少行数融合的 5 个内核 238 个共 3.4 ms；库 GEMM 201 个共 2.9 ms（GDN 的输入投影一个内核 28 µs，读权重主导）；
+  nccl AllReduce 82 个共 2.75 ms（每个 33.6 µs，消息只有几 KB）；注意力 + GDN 内核和采样约 1.9 ms；mix 的三个内核 243 个共 2.25 ms；
+  torch 的小算子 189 个共 1.71 ms；lm_head 1 个 0.71 ms。
+  几乎每个内核都 ≥5.3 µs，所以**减内核数比把单个内核写快更管用**。剩下最大的一项是 nccl AllReduce（17%），
+  **试过换不掉**：自己写的单次往返内核（数据走主机锁页共享内存）4 KB 消息 23.4 µs，nccl 同一轮 21.7~29.8；16 KB 38.1 对 29.7——没有更快，所以包里没有 AllReduce 的改动，
+  （这部分改动不在包里。）
+- **"慢图"**：每次启动会抽到几张慢的解码 CUDA graph（某个 batch size 的速度只有正常的一半；抽到得最多的是 c2 和 c16：c2 51 → 34，c16 约 400 → 195~250。
+  c16 最近几版都没量到快状态：24 文件版 275~276、26 文件版 274.7、29 文件版两次是 297、298，31 文件版 303，33 文件版 299.8）。64k 各档每次启动之间也有约 ±5% 的波动（同一版 4 并发 × 65k × 512 量到过 50.2 和 48.3 s），**跨版本比要看多次**。
+  同一次启动内很稳定，重抓图留最快的对 bs2/4/8/12 有效、bs1 无效。根因没找到（已排除时钟频率、各卡不同步、5 个图分发开关）；
+  已知和显存地址有关且是确定的。**实用做法：每次启动后先把要用的并发各测一遍纯解码，慢的重启。**
+- **MTP / EAGLE 不划算**：能起，接受长度 1.9~2.1，但一次迭代是两遍完整的 40 层前向（验证 + 草稿），而这边解码是 kernel launch 开销主导的，
+  所以成本正好翻倍：c1 16.9 / c4 74.4 / c8 62.8 对不开的 36.5 / 118 / 215。c16 下 TP2 进程在 `libhsa-runtime64` 里 SIGFPE。
+- `chunked_prefill_size` 开到 16384 是 wash（64k 下 c4 / c8 的 TTFT 和时延在噪声内），保持 8192。
+- 一条 65k 请求在单卡上的 GPU 时间约 10.0 s（新版 trace，按内核归类）：库 GEMM（各种投影）约 2.0 s；MoE 约 1.8 s（Triton GEMM 1.53 s，
+  约 23 TFLOPS：TP=4 把每个专家的中间维切到 128，N 太小；加激活和排序 0.25 s）；nccl AllReduce 约 1.4 s（32 MB 一次 2.1~2.4 ms；
+  我们这台机器卡之间只有 PCIe、没有 XGMI，是链路上限，软件省不了）；attention 主内核约 1.24 s（第 1 块走 Triton 稠密内核 0.06 s，
+  其余 1.18 s 是 aiter 的 FA 稀疏内核，越靠后的块越贵，最后一块每层 17~33 ms）；GDN 约 1.26 s（不随上下文变贵）；
+  hyper-connection 约 1.03 s（`hc_combine` 0.61 + mix 0.43）；QSA 的 indexer 打分 0.10 s、topk 0.13 s、收拢选中的 K/V 约 0.25 s；
+  其余约 0.7 s 是 torch 的小算子（其中 K/V 的 FP4 舍入约 0.2 s，现已换成 Triton 内核）。
+- 试过不划算的：专家并行（EP=4，端到端反而从 66 s 变 86 s）、MTP（见上）、`chunked_prefill_size` 16384（见上）、把 combine 拆成两个内核并行算门控（`hc_combine_split`，这个镜像上单独跑是坏的，服务里已关掉，**别开 `SGLANG_HC_COMBINE_SPLIT`**）。
+- 还剩的空间（一条 65k 请求）：FA 稀疏内核 1.18 s（每个 query 读自己选中的 2048 个 token 的 K/V，按算量推是访存主导，
+  没单独量；自己写内核能不能更快没验证）；MoE 的分组 GEMM ≤ 0.6 s（现有调参表已是 630 组网格里 M=8192 的最优）；
+  `hc_combine` ≤ 0.25 s。没有哪一项能再带来两位数的提升。
+
+## 哪些验证过、哪些没有
+
+**真权重验证过**（2026-12-05 ~ 12-07，4 张 K100_AI / gfx928，TP=4）：
+
+- 权重 33 个分片按 index 全部加载，日志里没有缺失 / 多余权重键的告警；加载约 23 s / 卡。
+- 分词器、对话模板：`--trust-remote-code` + 模型目录自带代码这条路走得通。`--reasoning-parser qwen4` 能把思考切到 `reasoning_content`，
+  `/v1/messages` 上是独立的 `thinking` 块；关思考（`thinking.type = disabled` 或 `chat_template_kwargs.enable_thinking=false`）生效。
+- gsm8k 100 题 98/100（人工复核后 99）；真实调用记录 5 条（含图片、工具调用、4.3 万 token 的长上下文）内容和格式人工看过。
+- prefill 的 mix 改动：和原路径比 fp32 参考，两者的误差相同（均绝差 2.75e-4）；改完重跑验收脚本 **13/13**
+  （另一次启动上 12/13：没过的是"并发"那项，是测试自己设计得不稳，已改，见"出问题怎么查"）。
+  在 4.3 万 token 的真实记录上走快速路径，输出格式和改动前一样。
+- 长文本找针（QSA 2048 token 预算下）：8192 和 32768 两档、各在 10% / 50% / 90% 三个深度放了针，**6/6 都找对**（实测提示长度 7382 / 29306 token）。65536 这一档没测。
+- gsm8k 加了 mix 提速之后重跑：97/100（人工复核 98/100）；加了 indexer 内核之后重跑：97/100（复核 98/100，出错 0，105.4 tok/s）；
+  再加上 K/V FP4 内核之后重跑：97/100（复核 98/100：题 29 是判分脚本取错数、42 是噪声题、47 真算错；出错 0，108.7 tok/s）。都在采样波动内。
+- 多模态模式下带图片的 `/v1/messages` 请求正常；4 / 8 并发 × 65k 输入跑通，没有崩。
+- indexer 的 Triton 内核：卡上自检对 tilelang 版和纯 torch 参考（形状 1 行 ~ 8192 行、键 1 ~ 65536、含 256k 上下文的最后一块）全部通过；
+  同一个包只差开关的 A/B（两次启动的解码图状态相同）：单条 65k 11.2~11.5 → 10.2~10.5 s，c4×512 63.0 → 60.8 s，c8×512 109.1 → 104.4 s。
+  4.3 万 token 的真实记录上输出格式和改动前一样；这类记录是采样输出，同一段代码连跑三遍评分在 5~12 之间跳，输出差异是采样噪声。
+  gsm8k 100 题在加了 indexer 之后重跑：97/100（人工复核 98/100，出错 0，105.4 tok/s）。
+- K/V FP4 舍入的 Triton 内核：卡上自检对 torch 版**逐位相同**（形状 1 行 ~ 8192 行、次正规 / 边界值 / 正负零 / 全零、非连续输入、
+  开关关掉、CUDA graph 里重放）。同一个包只差开关的 A/B 见"性能"。这一版上重跑验收脚本 **13/13**、gsm8k 100 题 97/100（人工复核 98/100）。
+- 少行数 MoE 融合：卡上自检对 fp32 参考、对原路径（1 / 4 / 8 / 16 行，专家集合一致），CUDA graph 里重放结果相同；加上它之后重跑 gsm8k，原始分 99/100。
+- 归一化 + 门控 + combine 融合：卡上自检三个内核对 fp32 参考、4 个块接成链对参考（误差 0.039，原 JIT 路径 0.063）、认领的规矩
+  （第一次、对象对不上、换了人、连续两次 combine、超行数、块输出不连续）、CUDA graph（抓图时认人的和认完人抓的都和 eager 逐位相同）、开关。
+  第 10 条那版（24 个文件）重跑验收脚本 **11/11**（`--quick`）、gsm8k 两个种子 96 / 97（复核 97 / 99）。
+- indexer 融合内核：卡上自检对原 torch 路径**逐位相同**（解码 bs1 / 4 / 16、不抓图的逐条解码、extend 12 / 9 / 3 个 token 含位置很大的尾巴、
+  CUDA graph 里重放对 eager、换了输入重放），fp32 的 cos/sin 表和 bf16 表数值相同、表增长后跟着换，解码 q 补的 12 个头是 0；
+  一层这段的内核数 45 → 4，解码图里 bs1 139 → 44 µs。加上它之后重跑验收脚本 **11/11**、gsm8k 97/100（人工复核 99，出错 0，151.8 tok/s）、
+  真实调用记录 5 条（含 2 条带图片）重抽一遍内容和格式没问题、64k 各档 TTFT 没有变慢。
+- lm_head 向量内核、小批量线性层向量内核：卡上自检对 fp32 参考和对库 GEMM 的误差同一量级，CUDA graph 里重放结果相同，表外的形状 / M > 8 / 带 bias 都不接管；
+  加上之后重跑验收脚本 **11/11**（`--quick`）。
+- 采样融合内核：卡上自检的保留集合和原路径逐个相同（17 组 top_k / top_p / min_p / 温度，含带 -inf 的行和整行 -inf），每块的前 20 个和 `torch.topk` 相同，
+  抽样频率对得上保留分布，`Sampler.forward` 出 int64 且在保留集合里，要 logprob / sampling mask / 定了种子 / 带语法约束 / top_k > 64 / 批太大时都走原路径，
+  `top_ks_cpu` 跟着 `from_schedule_batch` / `filter_batch` / `merge_batch` 变。端到端见"性能"（只差开关的 A/B）。
+  这一版上重跑验收脚本 **11/11**、gsm8k 97/100（人工复核 99，出错 0），真实调用记录 5 条（含 2 条带图片）重抽一遍内容和格式没问题。
+- 稀疏注意力的解码内核：卡上自检对镜像原内核的差在 1e-3 量级（批 1 / 2 / 4 / 8 / 12 / 16，长度满 2051、不满一块、只有 1 个 key、长短不齐、
+  长度不是块大小的整数倍、topk 1000 / 12；没写到的缓冲区先填 NaN，证明没读到没写的行），原内核跑不了的形状（fp16、一组 8 个 q 头）对 fp32 的 torch 参考；
+  CUDA graph 里抓图后只改缓冲区里的长度再重放，三组长度都对；不该接管的形状都返回 `None`；开关在子进程里生效。
+  第 14 条那版（31 个文件）上重跑验收脚本 **11/11**（`--quick`）、gsm8k 97/100（人工复核 99，出错 0，177.4 tok/s），
+  真实调用记录 5 条（含 2 条带图片，思考开关按记录原样）重跑一遍内容和格式没问题。这一轮的 5 条都是按记录原样开着思考跑的，其中一条（27k token 的长记录）
+  思考很长，输出上限 4096 时停在思考里，上限放到 16384 才以一个合法的 `Read` 调用结束（38,292 字，stop = `tool_use`）。
+- 取消请求（第 15 条）：`dcu/abort_check.py` 在服务外面用客户端断开的方式各走一遍（一条约 36k token 的提示在分块 prefill 中途断开；一条排队中的请求被取消），打补丁前两条都是 4 个调度进程全死、服务退出，打补丁后服务活着、下一条请求正常、日志里没有 Traceback。
+- 索引器 top-k 的输出定序（第 16 条）：卡上自检 17 组形状（各种长度、大量并列、整行同值、长度不足 / 为 0、`row_start` 不为 0、k = 512 / 2048、64k 上下文）和 torch 参考逐个相同，同一份输入连调 30 遍逐位相同，同时确认镜像内核自己（后处理关掉）在并列的行上确实会给出不同的结果；服务里关图、开图各发 8 遍（2049 / 2052 / 2053 / 2100 token 四种长度）修后都逐位相同。抓进图里计时每个调用多 7~14 µs，每步 10 次，约占解码一步的 0.5~0.6%；纯解码和 64k 四档都在启动之间的波动内（见"性能"）。这一版上 gsm8k 97/100（人工复核 99：题 7 是判分脚本取错数、42 是噪声题、47 真算错；出错 0，179.1 tok/s）。
+- `apply` / `status` 33/33；`revert` 之后已安装的文件和镜像原文件逐字节相同。
+
+**本机验证过**：`python3 -I selftest.py` 48 项（核对、替换、幂等、还原、对不上时拒写、改过之后拒还原、版本不符、覆盖层）。
+
+**没验证**：
+
+- 256k 上下文（真权重下没起过）；65536 这一档的找针；
+- 视觉塔数值上的正确性（只有"模型看懂了截图"这个旁证）、视频输入；
+- `--ple-offload-embedding`；
+- 这张卡以外的设备（调参表、QSA 配置表都是按 `K100_AI` / `gfx928` 选的，别的卡要重新调）。
+
+启动日志里这些是噪声，不用管：`multimodal all-gather disabled (CUDA error: invalid argument)`、tilelang 的 `Data race detected` 警告。
+
+## 出问题怎么查
+
+| 现象 | 先看 |
+|---|---|
+| `环境错误：--sglang-root 不像 sglang 包目录` | 要指到含 `srt/` 的那个 `sglang` 目录：`python3 -c "import sglang, os; print(os.path.dirname(sglang.__file__))"` |
+| `sglang 版本是 0.5.x` 和 0.5.18 不一样 | 换了镜像。这个包的文件是对着 0.5.18 那个镜像手移的，别的版本要先重新核对再谈 `--force` |
+| `MODIFIED` / `FOREIGN_NEW` | 安装目录里有人改过。先 `diff` 看改了什么，确认可以盖再 `apply --force`；是海光自己加了 qwen4 的话就不需要这个包了 |
+| 导入探针失败 | 在没有 `sglang/`、`aiter/` 源码目录的地方跑（`/tmp`），否则本地目录会遮住已安装的包；本镜像里不用 `source /opt/dtk/env.sh` |
+| 服务起来了，但请求一来调度进程全死 | 看 `port.py status` 是不是 33/33（QSA 那个文件尤其）；是不是从别的容器 / 别的 sglang 起的 |
+| 同一提示贪心解码结果每次不一样 | `hc_mix_triton.py` 没换成包里的版本（原子加那个内核），或者设了 `SGLANG_HC_MIX_ATOMIC=1`；只有长上下文（约 2050 token 以上）才不一样的是 `fast_topk.py` 没换、或者设了 `SGLANG_HC_TOPK_SORT=0`（第 16 条） |
+| 客户端取消一条请求以后服务整个退出，日志里 `NameError: name '_make_abort_req' is not defined` | `scheduler.py` 没换成包里的版本（第 15 条）：看 `port.py status` |
+| 验收脚本"并发"那项没过 | 先看它报的是不是"没答完"。旧版这项问的是没有标准答案的问题、只查是否正常结束，并发批次一变句子就变，会偶发不过（2026-12-06 遇到一次）；现在的版本改成各答一道加法、核对结果，那一项过了 13/13 |
+| 4.3 万 token 以上的输入，prefill 比表里慢 1 s 左右 | `docker exec` 起的服务进程里是不是带了 `SGLANG_QSA_IDX_FAST=0`（A/B 用完忘了去掉）；卡上自检 `tests/qsa_idx_fast_test.py` 应该报"走快速路径=True" |
+| 重启后第一条长请求比后面慢好几秒 | 第一个 ≥1024 行的 mix 要现编 `torch.compile` 的图（约 5 s，只有一次）；在意的话起来以后先发一条长请求预热 |
+| 解码比表里慢一半 | 先测各并发档的纯解码，是慢图就重启；再确认 `HIP_VISIBLE_DEVICES` 的卡上没有别人的进程 |
+| 启动日志有 `Config file not found … E=256,N=128,device_name=K100_AI.json` | `SGLANG_MOE_CONFIG_DIR` 没指到 `dcu/moe_configs` |
+| `reasoning_content` 是空的，`<think>` 在 content 里 | 启动命令没带 `--reasoning-parser qwen4`，或者分词器的 chat template 不对 |
+| 起服务 OOM | 降 `CONTEXT_LENGTH`、`MAX_RUNNING`；注意卡上有没有别人的进程 |
+| 改坏了 | `python3 port.py revert`；提示"打完补丁以后又被改过"的文件，确认要丢弃再 `--force` |
+| 自己写内核，程序一多就慢得离谱 | gfx928 上很多程序各读"行内只有 256B、行距几 KB"的跨步小块时读带宽会塌（2304 个程序 130 GB/s、7 万个 10 GB/s）。每个程序行内连续读 **≥2KB** |
+| Triton 内核里按相对偏移取指针，一跑就 VMFault | 相对偏移是负数时 32 位字节偏移会回绕。把指针 bitcast 成 int64 加偏移再 bitcast 回来（`hcu_small_moe.py` 的 `_pick_ptr`） |
+| 想单独试包里的内核 | 别直接改安装目录；改 `files/` 里的文件后 `python3 port.py apply --force`，或者用 `overlay` 生成的覆盖层加 `PYTHONPATH`。`docker exec` 里能看到宿主机上全部的卡，多起的进程都要带 `-e HIP_VISIBLE_DEVICES=` |

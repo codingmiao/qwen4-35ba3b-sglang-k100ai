@@ -1,0 +1,8 @@
+# Python
+__pycache__/
+*.pyc
+# 打补丁以后的备份（port.py apply 生成）
+qwen4-port/state/
+# 测速的数据和结果
+benchmarks/data/
+results/
