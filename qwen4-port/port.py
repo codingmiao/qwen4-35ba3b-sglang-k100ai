@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """qwen4-port：让海光版 SGLang 0.5.18 镜像认得 Qwen4-35B-A3B（并修掉 gfx928 上 QSA 内核的崩溃）。
 
-做法：包里带着在这个镜像上手移好的 33 个完整文件（files/）和其中 28 个的镜像原版（base/）。
+做法：包里带着在这个镜像上手移好的 34 个完整文件（files/）和其中 28 个的镜像原版（base/）。
 apply 之前逐个核对容器里已安装文件的 sha256：
   - 等于 base/ 的 → 是这个镜像的原文件，备份后整体替换；
   - 等于 files/ 的 → 已经打过，跳过；
@@ -58,6 +58,7 @@ PROBES = [
     ("sglang.srt.layers.attention.qsa.sparse_attn", ["_GFX928_CONFIGS"]),
     ("sglang.srt.layers.attention.qsa.mqa", ["triton_qsa_mqa_prefill", "_use_triton_qsa_mqa_prefill"]),
     ("sglang.srt.layers.hc_mix_triton", ["fused_hc_mix", "fused_hc_mix_supported", "hc_norm_gate_supported"]),
+    ("sglang.srt.layers.hc_ple_conv", ["hc_ple_short_conv", "can_fuse_ple_short_conv"]),
     ("sglang.srt.layers.hcu_small_moe", ["small_moe_block", "small_moe_enabled"]),
     ("sglang.srt.layers.hyperconnection", ["GatedResidual", "_mix_compute_fast"]),
     ("sglang.srt.layers.logits_processor", ["lm_head_vec_supported", "lm_head_vec"]),
@@ -426,7 +427,7 @@ def stage_runtime(kit, quick):
         if rc != 0:
             problems.append("上游单测没全过")
         # 4) GPU 内核
-        print("[5/5] 内核自检（QSA 稀疏注意力 + indexer 打分 + hc_mix 混合 + K/V FP4 舍入 + MoE 解码路径 + 少行数 MoE 整块融合 + indexer 融合内核 + 小批量 lm_head 向量内核 + 小批量线性层向量内核 + top-k / top-p 采样融合 + 稀疏注意力解码内核 + 索引器 top-k 的排序 / 并列定序，要编译 triton / tilelang：编译结果有缓存时 2~3 分钟，新容器里第一次要十几分钟）")
+        print("[5/5] 内核自检（QSA 稀疏注意力 + indexer 打分 + hc_mix 混合 + K/V FP4 舍入 + MoE 解码路径 + 少行数 MoE 整块融合 + indexer 融合内核 + 小批量 lm_head 向量内核 + 小批量线性层向量内核 + top-k / top-p 采样融合 + 稀疏注意力解码内核 + PLE 短卷积的 prefill 内核 + 索引器 top-k 的排序 / 并列定序，要编译 triton / tilelang：编译结果有缓存时 2~3 分钟，新容器里第一次要十几分钟）")
         sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/attention/qsa/sparse_attn.py"))
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "qsa_gfx928_test.py"), "--expect-sha", sha], env, work, 1200)
         if rc == 2:
@@ -518,6 +519,13 @@ def stage_runtime(kit, quick):
         print(tail(out + err, 12))
         if rc == 1:
             problems.append("稀疏注意力解码内核自检没过（对原内核的精度、分段规则、cuda graph、接线或开关）")
+        sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/hc_ple_conv.py"))
+        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_ple_conv_test.py"), "--expect-sha", sha], env, work, 1800)
+        if rc == 2:
+            problems.append("内核自检环境不对")
+        print(tail(out + err, 12))
+        if rc == 1:
+            problems.append("PLE 短卷积 prefill 内核自检没过（和原路径不逐位相同、不该接的情形没退回原路径、接线或开关）")
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "topk_tie_test.py")], env, work, 1200)
         if rc == 2:
             problems.append("内核自检环境不对")

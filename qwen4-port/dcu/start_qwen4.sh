@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 容器内跑：起 Qwen4-35B-A3B 服务。前提：镜像对得上，并且已经 python3 port.py apply（本脚本会先查）。
-# 默认值就是在 4 张 K100_AI 上用真权重验收（gsm8k、agent 真实调用记录抽样、64k 并发）的那一套：TP=4、多模态、上下文 65536。
+# 默认值就是在 4 张 K100_AI 上用真权重实测过的那一套：TP=4、多模态、上下文 262144（256k，实际使用要用的长度）。
 #
 # 用法:
 #   cd /mydata/qwen4-port && HIP_VISIBLE_DEVICES=0,1,2,3 MODEL_PATH=<模型目录> bash dcu/start_qwen4.sh
@@ -11,8 +11,9 @@
 #   HIP_VISIBLE_DEVICES      用哪几张卡（如 0,1,2,3），张数必须等于 TP。机器是多人共用的，不给就不替你做主
 #   TP                       默认 4（BF16 权重约 127 GB，64 GB 的卡 4 张起）
 #   PORT                     默认 30400（30000 容易和别的实例撞）
-#   CONTEXT_LENGTH           默认 65536（验收用的值）。假权重下 16384 和 262144 都起过；真权重下 KV 池约 79 万 token，4 条满长输入占 33%、8 条占 66%
-#   MEM_FRACTION             --mem-fraction-static，默认 0.72（真权重、TP4、65536 上下文实测：建完 KV 池和解码图每卡还剩约 19 GB）
+#   CONTEXT_LENGTH           默认 262144（实际使用的长度）。KV 池约 79 万 token：4 条 64k 输入占 33%、8 条占 66%；满长（262144）输入同时只放得下 3 条，第 4 条要等前面的做完。
+#                            gsm8k、CC 记录抽样和 64k 并发那批数是在 65536 下测的（CONTEXT_LENGTH=65536 回到那一套）；262144 下另外测过，见 README
+#   MEM_FRACTION             --mem-fraction-static，默认 0.72（真权重、TP4 实测：上下文 262144 和 65536 建完 KV 池和解码图后每卡都还剩约 19 GB；3 条 25 万 token 的输入同时在跑时每卡再涨约 3 GB）
 #   MAX_RUNNING              --max-running-requests，默认 16
 #   DTYPE                    默认 bfloat16
 #   TOKENIZER_PATH           另指一个分词器目录（--tokenizer-path）。不给就用 MODEL_PATH 里的
@@ -22,6 +23,7 @@
 #   EXTRA_ARGS                额外启动参数，原样加在最后（试参数用）
 #   Q4_LM_ONLY=1             加 --language-model-only，只起语言模型（不收图片）。默认 0 = 多模态（实际使用要图片）。假权重下不带 --skip-tokenizer-init 起不来多模态
 #   Q4_GRAPH_ENV=0           不设 HIP_GRAPH_ACCUMULATE_DISPATCH=1 / HIP_GRAPH_USE_CMD_CACHE=0。默认设（海光 Qwen3.8 配方同款；外面已经设了的以外面为准）
+#   Q4_HCU_CONV1D=0          GDN 层的因果卷积不走镜像自带的厂商内核（SGLANG_USE_CAUSAL_CONV1D），用 sglang 自己的 Triton 内核。默认 1 = 走（长输入 prefill 快 3~4%，只作 A/B）
 #   SKIP_PORT_CHECK=1        跳过"补丁打全了没有"的检查
 #   Q4_MOE_CONFIG_DIR        MoE 内核（fused_moe_kernel）的调参配置目录，默认 <包>/dcu/moe_configs（K100_AI、TP=4 的形状上调的）。
 #                            设成空串就不用，回到 sglang 的内置默认配置
@@ -32,7 +34,7 @@ set -euo pipefail
 MODEL_PATH="${MODEL_PATH:-}"
 TP="${TP:-4}"
 PORT="${PORT:-30400}"
-CONTEXT_LENGTH="${CONTEXT_LENGTH:-65536}"
+CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
 MEM_FRACTION="${MEM_FRACTION-0.72}"
 MAX_RUNNING="${MAX_RUNNING:-16}"
 DTYPE="${DTYPE:-bfloat16}"
@@ -44,6 +46,7 @@ EXTRA_ARGS="${EXTRA_ARGS:-}"
 SKIP_PORT_CHECK="${SKIP_PORT_CHECK:-0}"
 Q4_LM_ONLY="${Q4_LM_ONLY:-0}"
 Q4_GRAPH_ENV="${Q4_GRAPH_ENV:-1}"
+Q4_HCU_CONV1D="${Q4_HCU_CONV1D:-1}"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-3600}"
 LOG="${LOG:-/tmp/qwen4_server.log}"
 OVERLAY_DIR="${OVERLAY_DIR:-/tmp/qwen4-overlay}"
@@ -125,6 +128,13 @@ if [ "$Q4_GRAPH_ENV" = "1" ]; then
   export HIP_GRAPH_ACCUMULATE_DISPATCH="${HIP_GRAPH_ACCUMULATE_DISPATCH:-1}"
   export HIP_GRAPH_USE_CMD_CACHE="${HIP_GRAPH_USE_CMD_CACHE:-0}"
 fi
+# GDN 层的因果卷积：镜像里带着海光的 causal_conv1d 包（causal_conv1d_fn_hcu），比 sglang 自己的 Triton 内核快 5 倍多（1 条 8192 token 的块、每层每卡 1.56 → 0.29 ms），
+# sglang 默认不用它。开了以后长输入的 prefill 快 3~4%（单条 65k 的 TTFT 8.15 → 7.85 s），解码不变。外面已经设了 SGLANG_USE_CAUSAL_CONV1D 的以外面为准
+if [ "$Q4_HCU_CONV1D" = "1" ]; then
+  export SGLANG_USE_CAUSAL_CONV1D="${SGLANG_USE_CAUSAL_CONV1D:-1}"
+else
+  unset SGLANG_USE_CAUSAL_CONV1D
+fi
 # MoE 内核配置：sglang 按 SGLANG_MOE_CONFIG_DIR/configs/<triton 版本>/ 找调参结果；这个变量一旦设了它就只认这个目录
 if [ -n "$Q4_MOE_CONFIG_DIR" ]; then
   [ -d "$Q4_MOE_CONFIG_DIR/configs" ] || die "Q4_MOE_CONFIG_DIR=$Q4_MOE_CONFIG_DIR 下没有 configs/ 目录"
@@ -140,9 +150,10 @@ echo "sglang 目录: $SGLANG_ROOT$note"
 echo "HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES  TP=$TP  PORT=$PORT  上下文=$CONTEXT_LENGTH  mem-fraction=$MEM_FRACTION${LOAD_FORMAT:+  load-format=$LOAD_FORMAT}"
 echo "日志: $LOG"
 echo "MoE 内核配置: ${Q4_MOE_CONFIG_DIR:-无（sglang 内置默认）}"
+echo "GDN 卷积: $([ "$Q4_HCU_CONV1D" = "1" ] && echo "镜像自带的厂商内核（SGLANG_USE_CAUSAL_CONV1D=$SGLANG_USE_CAUSAL_CONV1D）" || echo "sglang 的 Triton 内核（Q4_HCU_CONV1D=0）")"
 if [ "$DRY_RUN" = "1" ]; then
   # 打成一整行（带引号），可以直接复制去跑；开关换行，值跟着开关
-  line="${HIP_GRAPH_ACCUMULATE_DISPATCH:+HIP_GRAPH_ACCUMULATE_DISPATCH=$HIP_GRAPH_ACCUMULATE_DISPATCH }${HIP_GRAPH_USE_CMD_CACHE:+HIP_GRAPH_USE_CMD_CACHE=$HIP_GRAPH_USE_CMD_CACHE }${SGLANG_MOE_CONFIG_DIR:+SGLANG_MOE_CONFIG_DIR=$SGLANG_MOE_CONFIG_DIR }${PYTHONPATH:+PYTHONPATH=$PYTHONPATH }$PYTHON_BIN -m sglang.launch_server"
+  line="${HIP_GRAPH_ACCUMULATE_DISPATCH:+HIP_GRAPH_ACCUMULATE_DISPATCH=$HIP_GRAPH_ACCUMULATE_DISPATCH }${HIP_GRAPH_USE_CMD_CACHE:+HIP_GRAPH_USE_CMD_CACHE=$HIP_GRAPH_USE_CMD_CACHE }${SGLANG_MOE_CONFIG_DIR:+SGLANG_MOE_CONFIG_DIR=$SGLANG_MOE_CONFIG_DIR }${SGLANG_USE_CAUSAL_CONV1D:+SGLANG_USE_CAUSAL_CONV1D=$SGLANG_USE_CAUSAL_CONV1D }${PYTHONPATH:+PYTHONPATH=$PYTHONPATH }$PYTHON_BIN -m sglang.launch_server"
   for x in "${ARGS[@]}"; do
     case "$x" in --*) line+=$' \\\n    ' ;; *) line+=" " ;; esac
     line+=$(printf '%q' "$x")

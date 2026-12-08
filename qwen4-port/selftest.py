@@ -27,6 +27,7 @@ FILES, BASE = os.path.join(HERE, "files"), os.path.join(HERE, "base")
 NEW_FILES = [
     "kernels/ops/quantization/fp4_fake_quant.py", "srt/function_call/qwen4_detector.py",
     "srt/layers/hcu_small_moe.py", "srt/layers/hc_topk_sample.py", "srt/layers/hc_sparse_decode.py",
+    "srt/layers/hc_ple_conv.py",
 ]
 PATCHED_EXISTING = "srt/configs/qwen4_exp.py"
 SPARSE = "srt/layers/attention/qsa/sparse_attn.py"
@@ -109,7 +110,7 @@ def main():
     print(f"qwen4-port 自测：{N_FILES} 个文件，Python {sys.version.split()[0]}")
     section("包自身")
     N_NEW = len(NEW_FILES)
-    check("files/ 里有新增文件和替换文件各至少一个", N_NEW == 5 and N_FILES > N_NEW)
+    check("files/ 里有新增文件和替换文件各至少一个", N_NEW == 6 and N_FILES > N_NEW)
     check("base/ + files/ 的文件清单对得上（files/ = base/ + 新增）",
           sorted(os.path.relpath(os.path.join(r, n), BASE) for r, _, ns in os.walk(BASE) for n in ns)
           == sorted(p for p in port_mod.kit_files() if p not in NEW_FILES))
@@ -131,7 +132,7 @@ def main():
         "configs/test_qwen4_config.py", "function_call/test_qwen4_detector.py",
         "parser/test_qwen4_content_format.py", "qsa_gfx928_test.py", "hc_mix_det_test.py",
         "hcu_small_moe_test.py", "hc_norm_gate_test.py", "qsa_index_fused_test.py", "lm_head_vec_test.py", "linear_vec_test.py", "topk_sample_test.py",
-        "hc_sparse_decode_test.py", "topk_tie_test.py")))
+        "hc_sparse_decode_test.py", "topk_tie_test.py", "hc_row_shard_test.py", "hc_ple_conv_test.py")))
     check("version.py 里声明的版本和镜像一致", port_mod.SGLANG_VERSION in port_mod.IMAGE)
     # 第 32 个文件：scheduler.py 只比镜像原文件多一个 _make_abort_req（纯新增，别的行一个字都不能动）
     N_HELPER = 9  # 多出来的行数（定义 + 注释 + 两个空行）
@@ -193,7 +194,28 @@ def main():
     check("_hc_sort_rows 只启动一次 _hc_topk_fix_kernel，里面没有 .item() / .cpu() / .tolist() / synchronize（图里要能抓）",
           len(kcalls) == 1 and not syncs and sorted(ast.unparse(n.test) for n in ast.walk(fn) if isinstance(n, ast.If))
           == ["indices.shape[0] == 0", "k & k - 1"], str(syncs))
-    check("新增文件算进 N_FILES 以后还是 28 个有原件 + 5 个新增", N_FILES == 33 and N_NEW == 5, f"{N_FILES} / {N_NEW}")
+    check("新增文件算进 N_FILES 以后还是 28 个有原件 + 6 个新增", N_FILES == 34 and N_NEW == 6, f"{N_FILES} / {N_NEW}")
+    # 按行分片（qwen4_exp.py）：默认开；五个读分片方案的地方 + 模型 forward 里建方案；MoE 那次 AllReduce 靠 mlp_reduce_scatter 标志跳过
+    q4_src = open(os.path.join(FILES, "srt/models/qwen4_exp.py"), encoding="utf-8").read()
+    check("按行分片的开关 SGLANG_HC_ROW_SHARD 默认开（1），行数门槛是 SGLANG_HC_ROW_SHARD_MIN_ROWS，四个钩子都接了",
+          'os.environ.get("SGLANG_HC_ROW_SHARD", "1")' in q4_src and 'os.environ.get("SGLANG_HC_ROW_SHARD_MIN_ROWS", "2048")' in q4_src
+          and q4_src.count("_hc_row_shard_get(forward_batch)") == 5 and "forward_batch.hc_row_shard = shard" in q4_src
+          and "with get_forward().scoped(mlp_reduce_scatter=True):" in q4_src
+          and "elif not forward_batch.forward_mode.is_idle():\n            hidden_states = attn_tp_all_reduce(hidden_states)" in q4_src)
+    # PLE 短卷积的 prefill 内核（qwen4_exp.py）：forward 先试融合内核，返回 None 才走原来的路径；原来的 _short_conv 那一段不碰它
+    ple_src = open(os.path.join(FILES, "srt/layers/hc_ple_conv.py"), encoding="utf-8").read()
+    i_f = q4_src.index("output = self._fused_short_conv(gated_value, gated_value_normed, forward_batch, batch)")
+    i_o = q4_src.index("conv_output = self._short_conv(", i_f)
+    check("PLE 短卷积的开关 SGLANG_HC_PLE_CONV 默认开（true），只在 hcu 上；forward 里先试融合内核，返回 None 才走原来的路径",
+          'get_bool_env_var("SGLANG_HC_PLE_CONV", "true")' in ple_src and "is_hcu() and get_bool_env_var" in ple_src
+          and "if output is None:" in q4_src[i_f:i_o] and i_o - i_f < 140
+          and "from sglang.srt.layers.hc_ple_conv import hc_ple_short_conv" in q4_src
+          and "    def _fused_short_conv(" in q4_src)
+    sc = "    def _short_conv("
+    tail = q4_src[q4_src.index(sc):]
+    check("融合内核只在 _fused_short_conv 里调一次，原来的 _short_conv 那一段不碰它",
+          q4_src.count("hc_ple_short_conv(") == 1 and "hc_ple_short_conv" not in tail[: tail.index("    def _fused_short_conv(")]
+          and q4_src.count("_fused_short_conv(") == 2)
 
     section("A. 干净的镜像：体检 → apply → 幂等 → status → revert")
     site, root = make_tree()

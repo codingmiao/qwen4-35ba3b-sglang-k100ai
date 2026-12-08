@@ -1,6 +1,7 @@
 """Inference-only Qwen4-Exp (text + VL) on the Qwen3.5 backbone."""
 
 import math
+import os
 from contextlib import nullcontext
 from typing import Any, Iterable, Optional, Set, Tuple
 
@@ -29,16 +30,20 @@ from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.layers.communicator import get_attn_tp_context
 from sglang.srt.layers.dp_attention import (
     attn_tp_all_gather,
+    attn_tp_all_gather_into_tensor,
     attn_tp_all_reduce,
+    attn_tp_reduce_scatter_tensor,
     dp_gather_replicate,
     dp_scatter,
     get_attention_dp_size,
+    get_attn_tp_group,
     get_dp_global_num_tokens,
     get_global_dp_buffer,
     get_local_dp_buffer,
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.hc_ple_conv import hc_ple_short_conv
 from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
@@ -69,8 +74,133 @@ from sglang.srt.models.qwen3_5 import (
     Qwen3_5LinearDecoderLayer,
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_forward, get_parallel
 from sglang.srt.utils import logger
+
+# ---- prefill 的按行分片（SGLANG_HC_ROW_SHARD，默认 1 = 开；设 0 走原路径）----
+# 原路径每层两次 AllReduce（注意力/GDN 之后一次、MoE 之后一次），两次之后对全部行做的 hyper-connection
+# 的 combine / 归一化 / mix 每张卡都重复算一遍。行数多的时候换成：
+#   各卡部分和 [rows, hs] --reduce-scatter--> 本卡的 [rows/tp, hs]
+#   --> combine / mix 只算本卡的行 --> all-gather [rows/tp, hs] --> 块照旧吃全部行
+# 通信量和 AllReduce 一样（四卡 32 MB：AR 2.01 ms，RS+AG 2.17 ms），逐元素的活每卡只剩 1/4。
+# 残差流（[rows, hc*hs]）整个 forward 都按行分片：只在词嵌入处切开、最后 mix 之后拼回。
+# 只在 extend 且行数 >= SGLANG_HC_ROW_SHARD_MIN_ROWS 时走；解码、抓图、DP / EP 都走原路径。
+# 行数不是 tp 的整数倍时补零行：补的行只经过 hyper-connection 的逐行算子和 MoE（每个 token 各算各的），
+# 进注意力 / GDN 块之前切掉。
+# SGLANG_HC_ROW_SHARD_CHECK=1（只做排查用）：启动后前 3 个分片的 forward 里，每个钩子把同一份输入
+# 按原路径（AllReduce + 全部行）再算一遍，按行比差写进日志（只写 0 号卡）。每层算两遍，很慢。
+_HC_ROW_SHARD = os.environ.get("SGLANG_HC_ROW_SHARD", "1") != "0"
+_HC_ROW_SHARD_MIN_ROWS = int(os.environ.get("SGLANG_HC_ROW_SHARD_MIN_ROWS", "2048"))
+_HC_ROW_SHARD_CHECK = _HC_ROW_SHARD and os.environ.get("SGLANG_HC_ROW_SHARD_CHECK", "0") != "0"
+_hc_row_shard_check_left = [3]
+
+
+def _hc_row_shard_check_on(forward_batch: ForwardBatch) -> bool:
+    """这个 forward 要不要做逐层对照。所有卡必须给出同一个答案（里面带集合通信）。"""
+    return getattr(forward_batch, "hc_row_shard_check", False)
+
+
+def _hc_row_shard_diff(rank: int, layer_id: int, name: str, ref: torch.Tensor, got: torch.Tensor):
+    """原路径的结果 ref 对分片路径拼回来的 got（同形状、真实行）。只写 0 号卡的日志。"""
+    if rank != 0:
+        return
+    ref = ref.float()
+    got = got.float()
+    row = (ref - got).abs().reshape(ref.shape[0], -1).amax(dim=1)
+    scale = ref.reshape(ref.shape[0], -1).abs().amax(dim=1).clamp_min(1e-6)
+    i = int(row.argmax().item())
+    n_bad = int((row > 0.02 * scale).sum().item())
+    logger.info(
+        f"hc row shard check L{layer_id} {name}: 行数 {row.numel()} 最大绝对差 {float(row.max()):.4g} "
+        f"(第 {i} 行，该行最大值 {float(scale[i]):.4g}) 差超过该行 2% 的行数 {n_bad} "
+        f"平均相对差 {float(((row / scale).sum() / row.numel()).item()):.3g}"
+    )
+
+
+class _HCRowShard(msgspec.Struct, frozen=True):
+    tp: int
+    rank: int
+    rows: int  # 补齐到 tp 的整数倍以后的总行数
+    local: int  # 每卡负责的行数（= rows // tp）
+    tokens: int  # 真实行数
+
+
+def _hc_row_shard_new(forward_batch: ForwardBatch, tokens: int) -> Optional[_HCRowShard]:
+    """这个 forward 要不要按行分片：要就返回分片方案，不要返回 None。"""
+    if not _HC_ROW_SHARD or tokens < _HC_ROW_SHARD_MIN_ROWS or tokens <= 0:
+        return None
+    if forward_batch.tbo_parent_token_range is not None or get_is_capture_mode():
+        return None
+    if is_dp_attention_enabled() or not get_moe_a2a_backend().is_none():
+        return None
+    mode = forward_batch.forward_mode
+    if forward_batch._original_forward_mode is not None:
+        mode = forward_batch._original_forward_mode
+    if not mode.is_extend():
+        return None
+    group = get_attn_tp_group()
+    tp = group.world_size
+    if tp <= 1 or tp != get_tp_group().world_size:
+        return None
+    local = (tokens + tp - 1) // tp
+    return _HCRowShard(tp=tp, rank=group.rank_in_group, rows=local * tp, local=local, tokens=tokens)
+
+
+def _hc_row_shard_get(forward_batch: ForwardBatch) -> Optional[_HCRowShard]:
+    return getattr(forward_batch, "hc_row_shard", None)
+
+
+def _hc_row_shard_embed(embeds: torch.Tensor, shard: _HCRowShard, hc_count: int) -> torch.Tensor:
+    """[tokens, hs] 的词嵌入 --> 本卡那些行拼成的 [local, hc * hs]。"""
+    if shard.rows != shard.tokens:
+        embeds = F.pad(embeds, (0, 0, 0, shard.rows - shard.tokens))
+    embeds = embeds[shard.rank * shard.local : (shard.rank + 1) * shard.local]
+    return torch.cat([embeds] * hc_count, dim=-1)
+
+
+def _hc_row_shard_scatter(x: torch.Tensor, shard: _HCRowShard) -> torch.Tensor:
+    """块的输出（各卡的部分和）[tokens, d] --> reduce-scatter --> 本卡的 [local, d]。"""
+    if shard.rows != shard.tokens:
+        x = F.pad(x, (0, 0, 0, shard.rows - shard.tokens))
+    else:
+        x = x.contiguous()
+    if x.shape[0] != shard.rows:
+        raise RuntimeError(
+            f"hc row shard scatter: x={tuple(x.shape)} shard={shard}"
+        )
+    out = torch.empty((shard.local, x.shape[1]), dtype=x.dtype, device=x.device)
+    attn_tp_reduce_scatter_tensor(out, x)
+    return out
+
+
+def _hc_row_shard_gather(x: torch.Tensor, shard: _HCRowShard, full: bool = False) -> torch.Tensor:
+    """本卡的 [local, d] --> all-gather 成 [rows, d]；full=False 时切回真实行数 [tokens, d]。"""
+    x = x.contiguous()
+    if x.shape[0] != shard.local:
+        raise RuntimeError(
+            f"hc row shard gather: 输入 {tuple(x.shape)} 不是本卡的 {shard.local} 行（{shard}）"
+        )
+    out = torch.empty((shard.rows, x.shape[1]), dtype=x.dtype, device=x.device)
+    attn_tp_all_gather_into_tensor(out, x)
+    return out if full else out[: shard.tokens]
+
+
+def _hc_row_shard_full_res(residual, shard: _HCRowShard):
+    """mix 留下的 residual（本卡的行）拼回全部行、切回真实行数。"""
+    return tuple(
+        None if r is None else _hc_row_shard_gather(r, shard, full=True)[: shard.tokens]
+        for r in residual
+    )
+
+
+def _hc_row_shard_diff_res(rank: int, layer_id: int, name: str, ref, got, lo: int, n: int):
+    """residual 是 (残差流, 归一化以后的残差流, 门控) 这样的元组；ref 是全部真实行，got 是本卡的行。"""
+    for k in range(len(ref)):
+        if ref[k] is None:
+            continue
+        n_k = min(n, ref[k].shape[0] - lo)
+        _hc_row_shard_diff(rank, layer_id, f"{name}[{k}]", ref[k][lo : lo + n_k].contiguous(), got[k][:n_k])
+
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -1394,19 +1524,55 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        conv_output = self._short_conv(
-            gated_value_normed,
-            forward_batch,
-            batch,
-        )
-        output = gated_value + conv_output
-        if not batch.use_decode_fast_path:
-            output = torch.where(
-                batch.valid_tokens.unsqueeze(-1),
-                output,
-                torch.zeros_like(output),
+        # prefill（extend）走融合内核：卷积、silu、加残差、无效行置 0、状态回写一次做完，结果和下面逐位相同；
+        # 解码、target-verify、行的排法不是「第 i 条请求的 token 依次排在前 sum(len[:i]) 行之后」时返回 None
+        output = self._fused_short_conv(gated_value, gated_value_normed, forward_batch, batch)
+        if output is None:
+            conv_output = self._short_conv(
+                gated_value_normed,
+                forward_batch,
+                batch,
             )
+            output = gated_value + conv_output
+            if not batch.use_decode_fast_path:
+                output = torch.where(
+                    batch.valid_tokens.unsqueeze(-1),
+                    output,
+                    torch.zeros_like(output),
+                )
         return _pad_token_rows(output, batch.physical_tokens)
+
+    def _fused_short_conv(
+        self,
+        residual: torch.Tensor,
+        x: torch.Tensor,
+        forward_batch: ForwardBatch,
+        batch: _PLEBatch,
+    ) -> Optional[torch.Tensor]:
+        """silu(conv(x)) + residual（无效行为 0），并把状态写回；不接的情形返回 None（这时状态没被改动）。"""
+        if batch.use_decode_fast_path or not batch.mode.is_extend():
+            return None
+        lens_cpu = forward_batch.extend_seq_lens_cpu
+        if lens_cpu is None:
+            return None
+        total = 0
+        for n in lens_cpu:
+            total += int(n)
+        if total != x.shape[0]:
+            return None
+        return hc_ple_short_conv(
+            x,
+            residual,
+            self.conv1d.weight,
+            get_req_to_token_pool().short_conv_layer_cache(self.layer_id),
+            batch.lengths,
+            batch.req_indices,
+            batch.token_offsets,
+            batch.state_indices,
+            _ple_track_targets(forward_batch, batch),
+            self.short_conv_state_len,
+            self.short_conv_dilation,
+        )
 
 
 class Qwen4ExpLayerExtensionMixin:
@@ -1479,6 +1645,17 @@ class Qwen4ExpLayerExtensionMixin:
                 [hidden_states for _ in range(self.hc_count)], dim=-1
             )
 
+        shard = _hc_row_shard_get(forward_batch)
+        check = _hc_row_shard_check_on(forward_batch)
+        if check:
+            # 对照（PLE 层除外，PLE 有状态不能算两遍）：同一份输入拼回全部行，按原路径做一遍 mix
+            if self.ple is None:
+                full_in = _hc_row_shard_gather(hidden_states, shard, full=True)
+                ref_h, ref_r = self.attn_hyper_connection.mix(full_in)
+            else:
+                # PLE 有状态，不能算两遍：这一层不对照
+                check = False
+
         if self.ple is not None:
             if ple_batch is None:
                 if not _get_ple_forward_mode(forward_batch).is_idle():
@@ -1487,14 +1664,34 @@ class Qwen4ExpLayerExtensionMixin:
                     )
                 self.ple.forward_idle(forward_batch)
             else:
-                ple_query = (
-                    hidden_states if residual is None else hidden_states + residual
-                )
-                hidden_states = hidden_states + self.ple(
-                    ple_query, forward_batch, ple_batch
-                )
+                shard = _hc_row_shard_get(forward_batch)
+                if shard is None:
+                    ple_query = (
+                        hidden_states if residual is None else hidden_states + residual
+                    )
+                    hidden_states = hidden_states + self.ple(
+                        ple_query, forward_batch, ple_batch
+                    )
+                else:
+                    # PLE 是按整个 batch 组织的（预取、卷积状态）：拼回全部行算一次，再切回本卡的行
+                    assert residual is None
+                    full = _hc_row_shard_gather(hidden_states, shard)
+                    full = full + self.ple(full, forward_batch, ple_batch)
+                    if shard.rows != shard.tokens:
+                        # 补零行各卡一致，和词嵌入那里的补法一样
+                        full = F.pad(full, (0, 0, 0, shard.rows - shard.tokens))
+                    hidden_states = full[
+                        shard.rank * shard.local : (shard.rank + 1) * shard.local
+                    ]
 
         hidden_states, residual = self.attn_hyper_connection.mix(hidden_states)
+        if shard is not None:
+            # 切回真实行数：注意力 / GDN 块按 forward_batch 的序列信息组织，不该看到补的行
+            hidden_states = _hc_row_shard_gather(hidden_states, shard)
+            if check:
+                lo = shard.rank * shard.local
+                _hc_row_shard_diff(shard.rank, self.layer_id, "mix 输出", ref_h[: shard.tokens], hidden_states)
+                _hc_row_shard_diff_res(shard.rank, self.layer_id, "mix 残差", ref_r, residual, lo, shard.local)
         return hidden_states, residual
 
     def _prepare_qwen4_exp_mlp(
@@ -1503,10 +1700,35 @@ class Qwen4ExpLayerExtensionMixin:
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
     ):
-        if not forward_batch.forward_mode.is_idle():
+        shard = _hc_row_shard_get(forward_batch)
+        check = _hc_row_shard_check_on(forward_batch)
+        if check:
+            # 对照：原路径是 AllReduce 以后对全部行做 combine + mix
+            full_res = _hc_row_shard_full_res(residual, shard)
+            lo = shard.rank * shard.local
+            hi = min(shard.tokens, lo + shard.local)
+            # AllReduce 是原地的：不先 clone，主路径的输入就成了已经加过 4 份的
+            full_blk = attn_tp_all_reduce(hidden_states.clone())
+            blk_ref = full_blk[lo:hi].contiguous()
+            full_c = self.attn_hyper_connection.combine(full_blk, full_res)
+            ref_c = full_c[lo:hi].contiguous()
+            ref_h, ref_r = self.mlp_hyper_connection.mix(full_c)
+        if shard is not None:
+            hidden_states = _hc_row_shard_scatter(hidden_states, shard)
+        elif not forward_batch.forward_mode.is_idle():
             hidden_states = attn_tp_all_reduce(hidden_states)
+        if check:
+            _hc_row_shard_diff(shard.rank, self.layer_id, "块输出 (B)", blk_ref, hidden_states[: hi - lo])
         hidden_states = self.attn_hyper_connection.combine(hidden_states, residual)
+        if check:
+            _hc_row_shard_diff(shard.rank, self.layer_id, "combine 输出 (B)", ref_c, hidden_states[: hi - lo])
         hidden_states, residual = self.mlp_hyper_connection.mix(hidden_states)
+        if shard is not None:
+            hidden_states = _hc_row_shard_gather(hidden_states, shard)
+            if check:
+                lo = shard.rank * shard.local
+                _hc_row_shard_diff(shard.rank, self.layer_id, "mix 输出 (B)", ref_h, hidden_states)
+                _hc_row_shard_diff_res(shard.rank, self.layer_id, "mix 残差 (B)", ref_r, residual, lo, shard.local)
         return hidden_states, residual
 
     def _qwen4_exp_use_dp_moe_gather(self) -> bool:
@@ -1522,6 +1744,19 @@ class Qwen4ExpLayerExtensionMixin:
     ) -> torch.Tensor:
         if not self.config.num_experts:
             return self.mlp(hidden_states)
+
+        shard = _hc_row_shard_get(forward_batch)
+        if shard is not None:
+            if _hc_row_shard_check_on(forward_batch):
+                # 对照：MoE 按原样（不补行、自己做 AllReduce）算一遍；先算它，免得 MoE 原地改了输入
+                ref = self.mlp(hidden_states[: shard.tokens].clone(), forward_batch)
+            # MoE 自己的那个 AllReduce 不做（留成各卡的部分和），由 _postprocess 里的 reduce-scatter 代替
+            with get_forward().scoped(mlp_reduce_scatter=True):
+                hidden_states = self.mlp(hidden_states, forward_batch)
+            if _hc_row_shard_check_on(forward_batch):
+                got = _hc_row_shard_gather(_hc_row_shard_scatter(hidden_states, shard), shard)
+                _hc_row_shard_diff(shard.rank, self.layer_id, "MoE 输出", ref, got)
+            return hidden_states
 
         use_dp_moe_gather = self._qwen4_exp_use_dp_moe_gather()
         use_attn_tp_a2a_scatter = self._qwen4_exp_use_attn_tp_a2a_scatter()
@@ -1572,7 +1807,19 @@ class Qwen4ExpLayerExtensionMixin:
         residual: Optional[torch.Tensor],
         forward_batch: ForwardBatch,
     ):
+        shard = _hc_row_shard_get(forward_batch)
+        check = _hc_row_shard_check_on(forward_batch)
+        if check:
+            # 对照：原路径是 AllReduce 以后对全部行做 combine
+            full_res = _hc_row_shard_full_res(residual, shard)
+            ref = self.mlp_hyper_connection.combine(attn_tp_all_reduce(hidden_states[: shard.tokens].clone()), full_res)
+        if shard is not None:
+            hidden_states = _hc_row_shard_scatter(hidden_states, shard)
         hidden_states = self.mlp_hyper_connection.combine(hidden_states, residual)
+        if check:
+            lo = shard.rank * shard.local
+            hi = min(shard.tokens, lo + shard.local)
+            _hc_row_shard_diff(shard.rank, self.layer_id, "combine 输出 (C)", ref[lo:hi].contiguous(), hidden_states[: hi - lo])
         return hidden_states, None
 
 
@@ -1849,6 +2096,15 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             if self.has_ple
             else None
         )
+        shard = _hc_row_shard_new(forward_batch, hidden_states.shape[0])
+        forward_batch.hc_row_shard = shard
+        forward_batch.hc_row_shard_check = False
+        if shard is not None and _HC_ROW_SHARD_CHECK and _hc_row_shard_check_left[0] > 0:
+            _hc_row_shard_check_left[0] -= 1
+            forward_batch.hc_row_shard_check = True
+        if shard is not None:
+            hidden_states = _hc_row_shard_embed(hidden_states, shard, self.hc_count)
+
         residual = None
         aux_hidden_states = []
         for i in range(self.start_layer, self.end_layer):
@@ -1874,7 +2130,16 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         _commit_ple_batch(ple_batch, forward_batch)
 
         hc_hidden_states = hidden_states
+        check = _hc_row_shard_check_on(forward_batch)
+        if check:
+            ref = self.hyper_connection_mixer.mix(_hc_row_shard_gather(hidden_states, shard, full=True))[0]
         hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
+        if shard is not None:
+            hidden_states = _hc_row_shard_gather(hidden_states, shard)
+            if check:
+                _hc_row_shard_diff(shard.rank, -1, "最后的 mix 输出", ref[: shard.tokens], hidden_states)
+            if not forward_batch.forward_mode.is_idle():
+                hc_hidden_states = _hc_row_shard_gather(hc_hidden_states, shard)
         if not forward_batch.forward_mode.is_idle():
             return hidden_states, hc_hidden_states
 
