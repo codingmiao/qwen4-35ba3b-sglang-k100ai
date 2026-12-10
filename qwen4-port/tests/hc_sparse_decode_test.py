@@ -12,9 +12,11 @@
      一组 q 头超过 16 个、head_dim 不是 2 的幂、开关关掉）都返回 None；
   4) 接线：后端文件里有调用；开关和分段数覆盖在子进程里生效；
   5) 参考：图里的 GPU 耗时，对原内核（满 2051 个 key，和只有 100 / 1000 个有效 key 的短上下文）。
+  6) 解码取 K/V 之前的压实：池子开 SGLANG_USE_HND_KVCACHE（K、V 都按 token 连续）时走包里的入口，对镜像默认排布下的压实和 torch 逐位相同；
+     两种排布各只编一份（批大小、长度不另编；请求下标 int64 / int32 各算一份）；参考：图里每层的耗时（位置→槽位是打乱的，比服务里慢好几倍，只用来看相对大小）。
 
 容器内跑；--expect-sha 是 files/srt/layers/hc_sparse_decode.py 的 sha256，用来确认加载的是包里这一份：
-    PYTHONPATH=<overlay> python3 hc_sparse_decode_test.py --expect-sha <sha256>
+    PYTHONPATH=<overlay> python3 hc_sparse_decode_test.py --expect-sha <hc_sparse_decode.py 的 sha256> --expect-sha-qsa <qsa/sparse_attn.py 的 sha256>
 退出码：0 = 通过（没有可用显卡时跳过）；1 = 不过；2 = 用法 / 环境错误。
 """
 from __future__ import annotations
@@ -28,6 +30,7 @@ import sys
 import time
 
 import torch
+import torch.nn.functional as F
 
 TOPK = 2051  # 服务里运行时的 topk（2048 + 压缩比 - 1），不是 2 的幂
 HKV = 1  # TP=4 时每卡的 KV 头数
@@ -85,6 +88,7 @@ def close(a, b):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--expect-sha")
+    ap.add_argument("--expect-sha-qsa")
     args = ap.parse_args()
     hsd = importlib.import_module("sglang.srt.layers.hc_sparse_decode")
     bmod = importlib.import_module("sglang.srt.layers.attention.qwen_sparse_attn_backend")
@@ -92,6 +96,11 @@ def main():
     got = hashlib.sha256(open(hsd.__file__, "rb").read()).hexdigest()
     print(f"加载的 hc_sparse_decode.py：{hsd.__file__}\n  sha256 {got}")
     if args.expect_sha and args.expect_sha != got:
+        print("结果： FAIL（加载的不是包里这一份）")
+        return 1
+    got_qsa = hashlib.sha256(open(qsa.__file__, "rb").read()).hexdigest()
+    print(f"加载的 qsa/sparse_attn.py：{qsa.__file__}\n  sha256 {got_qsa}")
+    if args.expect_sha_qsa and args.expect_sha_qsa != got_qsa:
         print("结果： FAIL（加载的不是包里这一份）")
         return 1
     if not torch.cuda.is_available() or torch.version.hip is None:
@@ -307,6 +316,112 @@ def main():
         t_old = gput(orig)
         print(f"  参考：B={B}、每条 {n} 个有效 key，图里每层：新内核 {t_new:.1f} us（分 {hsd.decode_config(B, HKV, TOPK, GROUP, D)[0]} 段），"
               f"原路径 {t_old:.1f} us（含相对下标表）", flush=True)
+    # 6) 解码取 K/V 之前的压实（qsa/sparse_attn.py 的 qwen_sparse_kv_compact_hnd_triton + 后端 _compact_qsa_kv 的接线）
+    #    池子开 SGLANG_USE_HND_KVCACHE 以后 K、V 都是 (pages, heads, page, dim)。服务形状：每卡 1 个 KV 头、head_dim 256、page 64、topk 2051
+    print("6) 压实（V 按 token 连续的排布）", flush=True)
+    PAGES, PAGE, CTX = 4097, 64, 65536
+    kn = qsa._compact_kv_hcu_fa
+    check(hasattr(qsa, "qwen_sparse_kv_compact_hnd_triton"), "qsa/sparse_attn.py 里有 qwen_sparse_kv_compact_hnd_triton")
+    bsrc = open(bmod.__file__, encoding="utf-8").read()
+    i_c = bsrc.index("    def _compact_qsa_kv(")
+    i_g = bsrc.index("        qwen_sparse_kv_extraction_compact_triton(", i_c)
+    check('if layout == "hnd":' in bsrc[i_c:i_g] and "qwen_sparse_kv_compact_hnd_triton(" in bsrc[i_c:i_g],
+          "后端 _compact_qsa_kv 里 hnd 这种排布走 qwen_sparse_kv_compact_hnd_triton，排在镜像的通用内核前面")
+    g2 = torch.Generator(device=dev).manual_seed(7)
+
+    def pool_case(B, lens, req_dtype):
+        """同一份 K/V 数据两种排布：K 都是 [页, 头, 页内位置, 维度]；V 一种 [页, 头, 维度, 页内位置]（镜像默认），一种 [页, 头, 页内位置, 维度]。"""
+        k = torch.randn((PAGES, HKV, PAGE, D), device=dev, generator=g2).to(torch.bfloat16)
+        v_t = torch.randn((PAGES, HKV, PAGE, D), device=dev, generator=g2).to(torch.bfloat16)
+        v_d = v_t.permute(0, 1, 3, 2).contiguous()
+        nreq = 32
+        r2t = (((torch.arange(nreq * CTX, device=dev).reshape(nreq, CTX) * 7919 + torch.arange(nreq, device=dev)[:, None] * 104729)
+                % (PAGES * PAGE - PAGE) + PAGE).to(torch.int32))  # 第 0 页不用
+        idx = torch.full((B, TOPK), -1, dtype=torch.int32, device=dev)
+        for b, n in enumerate(lens):
+            if n > 0:
+                idx[b, :n] = torch.rand(CTX, device=dev, generator=g2).topk(n).indices.sort().values.int()
+        seq = torch.full((B,), CTX, dtype=torch.int32, device=dev)  # 服务里是上下文长度（65536），不是有效 key 的个数
+        valid_counts = torch.tensor(lens, dtype=torch.int32, device=dev)
+        cu_k = F.pad(valid_counts.cumsum(0), (1, 0)).int().contiguous()
+        reqi = torch.randperm(nreq, device=dev, generator=g2)[:B].to(req_dtype).contiguous()
+        pk = torch.full((sum(lens) or B, HKV, D), 7, dtype=torch.bfloat16, device=dev)
+        pv = torch.full_like(pk, 7)
+        return k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv
+
+    def torch_ref_compact(k, v_t, r2t, reqi, idx, cu_k):
+        out_k, out_v = [], []
+        rq, ix, ck = reqi.long().cpu(), idx.long().cpu(), cu_k.cpu().tolist()
+        for b in range(ix.shape[0]):
+            pos = ix[b, : ck[b + 1] - ck[b]]
+            slot = r2t[rq[b].item()][pos.cpu()].long()
+            page, off = (slot // PAGE).cpu(), (slot % PAGE).cpu()
+            out_k.append(k[page, :, off, :].reshape(len(pos), HKV * D))
+            out_v.append(v_t[page, :, off, :].reshape(len(pos), HKV * D))
+        return torch.cat(out_k).view(-1, HKV, D), torch.cat(out_v).view(-1, HKV, D)
+
+    def nvar():
+        """这个内核在当前进程里编了几份（镜像的 Triton 把编译结果放在 JITFunction.device_caches 里）。"""
+        n = 0
+        for v in kn.device_caches.values():
+            d = v[0] if isinstance(v, tuple) and v and hasattr(v[0], "__len__") else v
+            n += len(d)
+        return n
+
+    nvar0 = nvar()
+    for req_dtype in (torch.int64, torch.int32):
+        n_a = nvar()
+        for B, lens in ((1, [TOPK]), (2, [TOPK, 100]), (4, [TOPK] * 4), (6, [2050, 0, 7, 1000, TOPK, 33]), (16, [TOPK] * 16)):
+            k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(B, list(lens), req_dtype)
+            qsa.qwen_sparse_kv_extraction_compact_hcu_fa_triton(k, v_d, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE)
+            ref_k, ref_v = pk.clone(), pv.clone()
+            pk.fill_(7); pv.fill_(7)
+            qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE)
+            tk, tv = torch_ref_compact(k, v_t, r2t, reqi, idx, cu_k)
+            torch.cuda.synchronize()
+            same = torch.equal(pk, ref_k) and torch.equal(pv, ref_v)
+            vs_torch = torch.equal(pk[: tk.shape[0]], tk) and torch.equal(pv[: tv.shape[0]], tv)
+            rows = tk.shape[0]
+            check(same and vs_torch and rows == pk.shape[0],
+                  f"B={B}、每条 {[n for n in lens]} 个有效、req 下标 {str(req_dtype).replace('torch.', '')}："
+                  f"{'和 hcu_fa 排布下逐位相同、' if same else '和 hcu_fa 排布下的结果不同！'}"
+                  f"{'和 torch 逐位相同' if vs_torch else '和 torch 的不同！'}（{rows} 行）")
+        n_b = nvar()
+        check(n_b - n_a == 2, f"编译出来的份数：req 下标 {str(req_dtype).replace('torch.', '')} 时批 1 / 2 / 4 / 6 / 16 两种排布一共新编 {n_b - n_a} 份"
+                               "（每种一份；批大小、长度不另编。实测这个镜像的 Triton 3.6 里整数等于 1 也不另编，加不加 do_not_specialize 都是一份；请求下标换一种 dtype 才会再编一份，服务里它是固定的）")
+
+    def gput1(fn, n=8):
+        fn()
+        torch.cuda.synchronize()
+        s = torch.cuda.Stream()
+        with torch.cuda.stream(s):
+            fn()
+        c = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(c):
+            for _ in range(n):
+                fn()
+        torch.cuda.synchronize()
+        best = 1e9
+        for _ in range(3):
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(20):
+                c.replay()
+            torch.cuda.synchronize()
+            best = min(best, (time.perf_counter() - t0) / (20 * n) * 1e6)
+        try:
+            c.reset()
+        except AttributeError:
+            pass
+        return best
+
+    for B in (1, 4, 8, 16):
+        k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(B, [TOPK] * B, torch.int64)
+        t_d = gput1(lambda: qsa.qwen_sparse_kv_extraction_compact_hcu_fa_triton(k, v_d, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE))
+        t_t = gput1(lambda: qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE))
+        print(f"  参考（位置→槽位是打乱的，比服务里慢好几倍；服务里见剖析）：64k 上下文、B={B}，图里每层："
+              f"V 按维度存（镜像默认）{t_d:.1f} us，V 按 token 存 {t_t:.1f} us", flush=True)
+
     print("结果：", "FAIL" if failed else "全部通过")
     return 1 if failed else 0
 

@@ -4825,7 +4825,14 @@ class Scheduler(
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
             self._release_aborted_request(req.rid)
-            self.beam_coordinator.retire_group(req)
+            # [qwen4-port] 移植包补的：镜像的 Scheduler 里没有 beam_coordinator 这个属性（整个类里只有这一处用到），
+            # 排队中的请求被取消（客户端断开）走到这里就是 AttributeError，4 个调度进程全死、服务退出。
+            # 2026-12-09 服务第一次带上真实流量时就是这么挂的。没开 beam search 时什么都不用做。
+            beam_coordinator = getattr(self, "beam_coordinator", None)
+            if beam_coordinator is not None:
+                beam_coordinator.retire_group(req)
+            # [qwen4-port] 移植包补的：留一行日志，取消请求排查用（排队中等到取消的请求有几条、什么时候）。
+            logger.info("[qwen4-port] abort of a queued request, queued tokens = %d", len(req.origin_input_ids))
             self.ipc_channels.send_to_tokenizer.send_output(_make_abort_req(req), req)
             # For disaggregation decode mode, the request in the waiting queue has KV cache allocated.
             if self.disaggregation_mode == DisaggregationMode.DECODE:

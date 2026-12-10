@@ -757,7 +757,7 @@ def _compact_kv_hcu_fa(
     tl.store(v_dst, v_values, mask=mask)
 
 
-def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
+def _compact_paged_kv(
     k,
     v,
     req_to_token,
@@ -770,16 +770,18 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
     batch,
     topk,
     page_size: int,
-    k_scale: Optional[float] = None,
-    v_scale: Optional[float] = None,
+    v_strides,
+    block_topk: int,
+    num_warps: int,
+    k_scale: Optional[float],
+    v_scale: Optional[float],
 ):
-    """QSA-only compact from HCU FA paged KV. Pool layout is left unchanged."""
+    """_compact_kv_hcu_fa 的一次启动。K 是 (pages, heads, page, dim)；V 的排布由 v_strides 定（页、头、页内位置、维度）。"""
     if k.dtype != v.dtype or out_k.dtype != out_v.dtype:
         raise ValueError("QSA compact K/V input and output dtype pairs must match")
     dequantize_fp8 = is_fp8_kv_dtype(k.dtype) and not is_fp8_kv_dtype(out_k.dtype)
     heads = k.shape[1]
     dim = k.shape[3]
-    block_topk = 16
     _compact_kv_hcu_fa[(batch, heads, triton.cdiv(topk, block_topk))](
         k,
         v,
@@ -800,10 +802,7 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         k.stride(1),
         k.stride(2),
         k.stride(3),
-        v.stride(0),
-        v.stride(1),
-        v.stride(3),
-        v.stride(2),
+        *v_strides,
         out_k.stride(0),
         out_k.stride(1),
         out_k.stride(2),
@@ -815,7 +814,97 @@ def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
         BLOCK_TOPK=block_topk,
         BLOCK_D=triton.next_power_of_2(dim),
         DEQUANTIZE_FP8=dequantize_fp8,
-        num_warps=8,
+        num_warps=num_warps,
+    )
+
+
+def qwen_sparse_kv_extraction_compact_hcu_fa_triton(
+    k,
+    v,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    batch,
+    topk,
+    page_size: int,
+    k_scale: Optional[float] = None,
+    v_scale: Optional[float] = None,
+):
+    """QSA-only compact from HCU FA paged KV. Pool layout is left unchanged."""
+    _compact_paged_kv(
+        k,
+        v,
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        cu_k,
+        out_k,
+        out_v,
+        batch,
+        topk,
+        page_size,
+        (v.stride(0), v.stride(1), v.stride(3), v.stride(2)),
+        16,
+        8,
+        k_scale,
+        v_scale,
+    )
+
+
+# 移植包：池子的 K、V 都是 (pages, heads, page, dim) 时压实用的块大小 / warp 数（单卡上按服务形状量：批 1 时 16 / 4 最快、
+# 比它快约 6 us，批 2 以上 128 / 8 最快或并列最快；只编一份，取后者）。
+# 注意单卡微基准的位置→槽位是打乱的，量出来的原排布开销比服务里大好几倍（服务里 c4 × 64k 的 A/B 只差约 1 ms/步）；
+# 这里的取舍以服务里的 A/B 为准。
+_HND_COMPACT_BLOCK_TOPK = 128
+_HND_COMPACT_NUM_WARPS = 8
+
+
+def qwen_sparse_kv_compact_hnd_triton(
+    k,
+    v,
+    req_to_token,
+    req_indices,
+    indices,
+    seq_lens,
+    cu_k,
+    out_k,
+    out_v,
+    batch,
+    topk,
+    page_size: int,
+    k_scale: Optional[float] = None,
+    v_scale: Optional[float] = None,
+):
+    """移植包：池子开 SGLANG_USE_HND_KVCACHE 以后用它（K、V 都是 (pages, heads, page, dim)）。
+
+    内核和 hcu_fa 那个是同一个，取法也一样，只差 V 的步长：那种排布里 V 是 (pages, heads, dim, page)，
+    取一个 token 的 256 个数要跨 256 条缓存行（多搬 16 KB），这种排布里 V 按 token 连续。
+    服务里的数（12-10，64k 上下文解码的剖析 + 同机 A/B）：开着它压实一层约 13 us（c1）/ 71 us（c8），
+    64k 四档快 0.3%~2%（c4 × 512 39.35 → 38.86 s，c8 × 2048 120.6 → 118.6 s），命中的 64k 单条 69.4 → 70.6 tok/s，
+    短请求没有差别；输出逐位相同（tests/hc_sparse_decode_test.py）。"""
+    _compact_paged_kv(
+        k,
+        v,
+        req_to_token,
+        req_indices,
+        indices,
+        seq_lens,
+        cu_k,
+        out_k,
+        out_v,
+        batch,
+        topk,
+        page_size,
+        (v.stride(0), v.stride(1), v.stride(2), v.stride(3)),
+        _HND_COMPACT_BLOCK_TOPK,
+        _HND_COMPACT_NUM_WARPS,
+        k_scale,
+        v_scale,
     )
 
 
@@ -825,6 +914,7 @@ __all__ = [
     "qwen_sparse_valid_counts_triton",
     "qwen_sparse_kv_extraction_compact_triton",
     "qwen_sparse_kv_extraction_compact_hcu_fa_triton",
+    "qwen_sparse_kv_compact_hnd_triton",
     "sparse_gqa_fwd_interface_triton",
     "sparse_gqa_fwd_interface_triton_ck",
     "sparse_gqa_packed_decode_triton",

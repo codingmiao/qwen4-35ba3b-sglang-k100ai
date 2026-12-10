@@ -308,6 +308,81 @@ if HAS_TILELANG:
 # SGLANG_QSA_IDX_FAST=0 关掉这条路径（只作 A/B）
 _QSA_IDX_FAST = os.environ.get("SGLANG_QSA_IDX_FAST", "1") != "0"
 
+# 解码的打分内核（移植包加的，只在 HIP 上用）
+# 镜像的 tilelang 版每个线程块 128 个线程、只算 64 个压缩后的 key（4 个头补零到 16 个），网格是 批 × 页数/4，
+# 页数按 256k 上下文的上限定，绝大多数线程块一进来就退出。
+# 这个 Triton 版每个程序算 BLOCK_N 个 key、只做一次 dot，做的事和 tilelang 版一样：
+# 每个头先 relu 再对头求和、除以 sqrt(head_dim)，区间外保持 -inf。头数不到 16 的部分在这里补 0，不用在外面 torch.cat。
+# SGLANG_QSA_IDX_DEC_FAST=0 走回 tilelang 版（只作 A/B）。
+_QSA_IDX_DEC_FAST = os.environ.get("SGLANG_QSA_IDX_DEC_FAST", "1") != "0"
+# 每条请求最多起这么多程序，每个程序算 _QSA_IDX_DEC_BLOCK_N 个 key；上下文超过两者的乘积时每个程序接着算下一个块，
+# 网格大小不随上下文变。块 128 / 512 个程序 / 4 个 warp / 不分级是单卡上按形状扫出来的（批 1~16 × 16k / 64k / 256k）。
+_QSA_IDX_DEC_PROGS = 512
+_QSA_IDX_DEC_BLOCK_N = 128
+
+
+@triton.jit(do_not_specialize=["max_pages", "max_model_len"])
+def _triton_qsa_mqa_decode_kernel(
+    Q, KCache, PageTable, ContextLens, Logits, scale, max_pages, max_model_len,
+    REAL: tl.constexpr, HEADS: tl.constexpr, DIM: tl.constexpr, PAGE: tl.constexpr,
+    BLOCK_N: tl.constexpr, PROGS: tl.constexpr,
+):
+    b = tl.program_id(1)
+    ctx = tl.load(ContextLens + b)
+    offs_d = tl.arange(0, DIM)
+    offs_h = tl.arange(0, HEADS)
+    # 头数不到 HEADS 的部分补 0（下面求和时正好是 0）
+    q = tl.load(
+        Q + (b * REAL + offs_h[None, :]) * DIM + offs_d[:, None],
+        mask=(offs_h < REAL)[None, :],
+        other=0.0,
+    )  # [DIM, HEADS]
+    for blk in range(tl.program_id(0), tl.cdiv(ctx, BLOCK_N), PROGS):
+        offs_n = blk * BLOCK_N + tl.arange(0, BLOCK_N)
+        tok_ok = offs_n < ctx
+        page_id = tl.load(PageTable + b * max_pages + offs_n // PAGE, mask=tok_ok, other=0).to(tl.int64)
+        k = tl.load(
+            KCache + page_id[:, None] * (PAGE * DIM) + (offs_n % PAGE)[:, None] * DIM + offs_d[None, :],
+            mask=tok_ok[:, None],
+            other=0.0,
+        )  # [BLOCK_N, DIM]
+        scores = tl.dot(k, q)  # [BLOCK_N, HEADS]
+        red = tl.sum(tl.maximum(scores, 0.0), axis=1) / scale
+        tl.store(Logits + b.to(tl.int64) * max_model_len + offs_n, red, mask=tok_ok)
+
+
+def _triton_qsa_mqa_decode(q, k_cache, page_table, context_lens, logits, scale, max_model_len):
+    """在 tilelang_qsa_mqa_decode 里调用；做了就返回 True。有指针不是 16 字节对齐时返回 False 走原路径
+    （Triton 会为它另编一份，不能等到服务开始以后现编）。"""
+    page_table = page_table.to(device=q.device, dtype=torch.int32).contiguous()
+    context_lens = context_lens.to(device=q.device, dtype=torch.int32).contiguous()
+    q_kernel = q.to(torch.bfloat16).contiguous()
+    if any(t.data_ptr() % 16 for t in (q_kernel, k_cache, page_table, context_lens, logits)):
+        return False
+    query_heads, head_dim = q.shape[1:]
+    head_alignment = 16 if is_hip() else 8
+    _triton_qsa_mqa_decode_kernel[(_QSA_IDX_DEC_PROGS, q.shape[0])](
+        q_kernel,
+        k_cache.to(torch.bfloat16).contiguous(),
+        page_table,
+        context_lens,
+        logits,
+        scale,
+        page_table.shape[1],
+        max_model_len,
+        REAL=query_heads,
+        HEADS=max(head_alignment, ((query_heads + head_alignment - 1) // head_alignment) * head_alignment),
+        DIM=head_dim,
+        PAGE=int(k_cache.shape[1]),
+        BLOCK_N=_QSA_IDX_DEC_BLOCK_N,
+        PROGS=_QSA_IDX_DEC_PROGS,
+        num_warps=4,
+        num_stages=1,
+    )
+    return True
+
+
+
 
 @triton.jit
 def _triton_qsa_mqa_prefill_kernel(
@@ -536,6 +611,10 @@ def tilelang_qsa_mqa_decode(
         head_alignment,
         ((query_heads + head_alignment - 1) // head_alignment) * head_alignment,
     )
+    if _use_triton_qsa_mqa_decode(head_dim) and _triton_qsa_mqa_decode(
+        q, k_cache, page_table, context_lens, logits, float(score_scale or math.sqrt(head_dim)), max_model_len
+    ):
+        return logits
     q_kernel = q.to(torch.bfloat16)
     if kernel_heads != query_heads:
         q_kernel = torch.cat(
@@ -556,6 +635,18 @@ def tilelang_qsa_mqa_decode(
         float(score_scale or math.sqrt(head_dim)),
     )
     return logits
+
+def _use_triton_qsa_mqa_decode(head_dim: int) -> bool:
+    """只在 HIP 上用（别的设备没量过，保持 tilelang）。"""
+    return (
+        _QSA_IDX_DEC_FAST
+        and HAS_TRITON
+        and is_hip()
+        and head_dim >= 16
+        and head_dim & (head_dim - 1) == 0
+    )
+
+
 
 
 def qsa_mqa_prefill(

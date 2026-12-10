@@ -24,11 +24,17 @@
 #   Q4_LM_ONLY=1             加 --language-model-only，只起语言模型（不收图片）。默认 0 = 多模态（实际使用要图片）。假权重下不带 --skip-tokenizer-init 起不来多模态
 #   Q4_GRAPH_ENV=0           不设 HIP_GRAPH_ACCUMULATE_DISPATCH=1 / HIP_GRAPH_USE_CMD_CACHE=0。默认设（海光 Qwen3.8 配方同款；外面已经设了的以外面为准）
 #   Q4_HCU_CONV1D=0          GDN 层的因果卷积不走镜像自带的厂商内核（SGLANG_USE_CAUSAL_CONV1D），用 sglang 自己的 Triton 内核。默认 1 = 走（长输入 prefill 快 3~4%，只作 A/B）
-#   SKIP_PORT_CHECK=1        跳过"补丁打全了没有"的检查
+#   Q4_GRAPH_BS              解码 CUDA graph 抓哪些批大小（--cuda-graph-bs-decode），默认 "1 2 4 6 8 12 16"：bs6 平时用不到，是故意加进去的——这张卡的镜像上每次启动
+#                            总有一张解码图慢一倍。开着第 21 条（启动时量过每张图）时实测慢的总是"第 4 张抓的那张"（两种列表、二十来次启动；不量时不是这样，
+#                            所以第 21 条的改道是保底），让它落在 bs6 上，1 / 2 / 4 / 8 / 12 / 16 都是快的（慢了启动脚本会提示；
+#                            第 21 条还会把慢图上的批次改到更大的图上）。MAX_RUNNING 改小的话这个列表也要跟着改；设成空串用 sglang 自己的默认列表
+#   Q4_HND_KV=0              不设 SGLANG_USE_HND_KVCACHE：K/V 池用镜像默认的排布（V 按维度存）。默认 1 = 设成 1（K、V 都按 token 存，
+#                            解码取 K/V 之前的压实快一点；长上下文档快 0.3%~2%，输出逐位相同；只作 A/B）
 #   Q4_MOE_CONFIG_DIR        MoE 内核（fused_moe_kernel）的调参配置目录，默认 <包>/dcu/moe_configs（K100_AI、TP=4 的形状上调的）。
 #                            设成空串就不用，回到 sglang 的内置默认配置
 #   LOAD_TIMEOUT             等服务起来的最长时间（秒），默认 3600
 #   LOG                      服务日志，默认 /tmp/qwen4_server.log
+#   DECODE_LOG_INTERVAL       多少个解码步打一行 "Decode batch"，默认 40（sglang 的默认值）。长期开着的服务嫌日志密可以调到 200
 set -euo pipefail
 
 MODEL_PATH="${MODEL_PATH:-}"
@@ -43,10 +49,14 @@ TRUST_REMOTE_CODE="${TRUST_REMOTE_CODE:-1}"
 Q4_OVERLAY="${Q4_OVERLAY:-0}"
 LOAD_FORMAT="${LOAD_FORMAT:-}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+DECODE_LOG_INTERVAL="${DECODE_LOG_INTERVAL:-40}"   # 多少个解码步打一行 Decode batch（sglang 默认 40）
 SKIP_PORT_CHECK="${SKIP_PORT_CHECK:-0}"
 Q4_LM_ONLY="${Q4_LM_ONLY:-0}"
 Q4_GRAPH_ENV="${Q4_GRAPH_ENV:-1}"
 Q4_HCU_CONV1D="${Q4_HCU_CONV1D:-1}"
+Q4_HND_KV="${Q4_HND_KV:-1}"
+# 用 - 而不是 :- ：设成空串就是"不传这个参数"
+Q4_GRAPH_BS="${Q4_GRAPH_BS-1 2 4 6 8 12 16}"
 LOAD_TIMEOUT="${LOAD_TIMEOUT:-3600}"
 LOG="${LOG:-/tmp/qwen4_server.log}"
 OVERLAY_DIR="${OVERLAY_DIR:-/tmp/qwen4-overlay}"
@@ -113,13 +123,24 @@ ARGS=(
   --page-size 64
   --mamba-radix-cache-strategy extra_buffer   # Qwen3.8 同款：GDN 层的前缀缓存用额外 buffer
   --disable-custom-all-reduce         # 不关的话 decode 的 cuda graph capture 阶段在 aiter all-reduce 里 SIGSEGV（本镜像实测）
+  --enable-cache-report               # usage 里带前缀缓存命中数（cached_tokens / cache_read_input_tokens）。有的 API 网关统计用量时从这里读缓存命中，要用
+  --decode-log-interval "${DECODE_LOG_INTERVAL}"
 )
+# Qwen4 在这个镜像上不能用 --enable-mixed-chunk：稀疏注意力后端要求 prefill 批里每一行的前缀长度是压缩比的整数倍，
+# mixed 把正在解码的请求（前缀是任意长度）并进 prefill 批，设备端断言不成立，4 个调度进程全死。放开那条断言以后第一批还是崩，
+# 没继续查——它对卡顿的收益本来就小。这里直接拦住。
+case "${EXTRA_ARGS}" in
+  *--enable-mixed-chunk*) die "EXTRA_ARGS 里不能带 --enable-mixed-chunk（Qwen4 在这个镜像上不支持，见 README 的"启动"一节）" ;;
+esac
 # --language-model-only 只是为了假权重试跑（假权重 + --skip-tokenizer-init 时，多模态模式会卡在建 processor 上）。
 # 它不省显存（PLE 嵌入表两种模式都在卡上，每卡只差视觉塔的 0.2 GB），实际部署用多模态（Q4_LM_ONLY=0）。
 [ "$Q4_LM_ONLY" = "1" ] && ARGS+=(--language-model-only)
 [ -n "$TOKENIZER_PATH" ] && ARGS+=(--tokenizer-path "$TOKENIZER_PATH")
 [ "$TRUST_REMOTE_CODE" = "1" ] && ARGS+=(--trust-remote-code)
 [ -n "$LOAD_FORMAT" ] && ARGS+=(--load-format "$LOAD_FORMAT")
+# 解码图的批大小：默认多抓一张用不到的 bs6（见文件头的 Q4_GRAPH_BS）
+# shellcheck disable=SC2206
+[ -n "$Q4_GRAPH_BS" ] && ARGS+=(--cuda-graph-bs-decode $Q4_GRAPH_BS)
 # shellcheck disable=SC2206
 [ -n "$EXTRA_ARGS" ] && ARGS+=($EXTRA_ARGS)
 
@@ -134,6 +155,14 @@ if [ "$Q4_HCU_CONV1D" = "1" ]; then
   export SGLANG_USE_CAUSAL_CONV1D="${SGLANG_USE_CAUSAL_CONV1D:-1}"
 else
   unset SGLANG_USE_CAUSAL_CONV1D
+fi
+# K/V 池的排布：镜像的池子带一个开关，开了 K、V 都按 token 连续存（第 24 条）。解码时取选中的 K/V 前要压实一遍，V 按维度存的话一个 token 的
+# 256 个数散在 256 条缓存行里。服务里的 A/B（12-10）：64k 上下文 c4 × 512 39.35 → 38.86 s、c8 × 2048 120.6 → 118.6 s，短请求没差别，
+# 输出逐位相同。外面已经设了 SGLANG_USE_HND_KVCACHE 的以外面为准
+if [ "$Q4_HND_KV" = "1" ]; then
+  export SGLANG_USE_HND_KVCACHE="${SGLANG_USE_HND_KVCACHE:-1}"
+else
+  unset SGLANG_USE_HND_KVCACHE
 fi
 # MoE 内核配置：sglang 按 SGLANG_MOE_CONFIG_DIR/configs/<triton 版本>/ 找调参结果；这个变量一旦设了它就只认这个目录
 if [ -n "$Q4_MOE_CONFIG_DIR" ]; then
@@ -150,10 +179,12 @@ echo "sglang 目录: $SGLANG_ROOT$note"
 echo "HIP_VISIBLE_DEVICES=$HIP_VISIBLE_DEVICES  TP=$TP  PORT=$PORT  上下文=$CONTEXT_LENGTH  mem-fraction=$MEM_FRACTION${LOAD_FORMAT:+  load-format=$LOAD_FORMAT}"
 echo "日志: $LOG"
 echo "MoE 内核配置: ${Q4_MOE_CONFIG_DIR:-无（sglang 内置默认）}"
+echo "解码图的批大小: ${Q4_GRAPH_BS:-sglang 默认}"
+echo "K/V 池: $([ "$Q4_HND_KV" = "1" ] && echo "K、V 都按 token 存（SGLANG_USE_HND_KVCACHE=$SGLANG_USE_HND_KVCACHE）" || echo "镜像默认排布（Q4_HND_KV=0）")"
 echo "GDN 卷积: $([ "$Q4_HCU_CONV1D" = "1" ] && echo "镜像自带的厂商内核（SGLANG_USE_CAUSAL_CONV1D=$SGLANG_USE_CAUSAL_CONV1D）" || echo "sglang 的 Triton 内核（Q4_HCU_CONV1D=0）")"
 if [ "$DRY_RUN" = "1" ]; then
   # 打成一整行（带引号），可以直接复制去跑；开关换行，值跟着开关
-  line="${HIP_GRAPH_ACCUMULATE_DISPATCH:+HIP_GRAPH_ACCUMULATE_DISPATCH=$HIP_GRAPH_ACCUMULATE_DISPATCH }${HIP_GRAPH_USE_CMD_CACHE:+HIP_GRAPH_USE_CMD_CACHE=$HIP_GRAPH_USE_CMD_CACHE }${SGLANG_MOE_CONFIG_DIR:+SGLANG_MOE_CONFIG_DIR=$SGLANG_MOE_CONFIG_DIR }${SGLANG_USE_CAUSAL_CONV1D:+SGLANG_USE_CAUSAL_CONV1D=$SGLANG_USE_CAUSAL_CONV1D }${PYTHONPATH:+PYTHONPATH=$PYTHONPATH }$PYTHON_BIN -m sglang.launch_server"
+  line="${HIP_GRAPH_ACCUMULATE_DISPATCH:+HIP_GRAPH_ACCUMULATE_DISPATCH=$HIP_GRAPH_ACCUMULATE_DISPATCH }${HIP_GRAPH_USE_CMD_CACHE:+HIP_GRAPH_USE_CMD_CACHE=$HIP_GRAPH_USE_CMD_CACHE }${SGLANG_MOE_CONFIG_DIR:+SGLANG_MOE_CONFIG_DIR=$SGLANG_MOE_CONFIG_DIR }${SGLANG_USE_CAUSAL_CONV1D:+SGLANG_USE_CAUSAL_CONV1D=$SGLANG_USE_CAUSAL_CONV1D }${SGLANG_USE_HND_KVCACHE:+SGLANG_USE_HND_KVCACHE=$SGLANG_USE_HND_KVCACHE }${PYTHONPATH:+PYTHONPATH=$PYTHONPATH }$PYTHON_BIN -m sglang.launch_server"
   for x in "${ARGS[@]}"; do
     case "$x" in --*) line+=$' \\\n    ' ;; *) line+=" " ;; esac
     line+=$(printf '%q' "$x")
@@ -177,6 +208,12 @@ while [ "$t" -lt "$LOAD_TIMEOUT" ]; do
     echo
     echo "服务起来了: http://<服务器地址>:$PORT  （日志: tail -f $LOG）"
     echo "接下来跑验收: $PYTHON_BIN $KIT/dcu/validate_qwen4.py --port $PORT"
+    # 第 21 条：每张解码图启动时量过一次。有慢图又没有更大的图可以改道（或者没开改道）时提示重启
+    tline=$(grep -a 'HC decode graph timing' "$LOG" | head -n 1 | sed 's/^.*HC decode graph timing/解码图每步耗时/')
+    [ -n "$tline" ] && echo "$tline"
+    if grep -aq 'HC decode graph bs[0-9]* is slow .* has no larger graph\|HC decode graphs could not be timed' "$LOG"; then
+      echo "提示: 有解码图是慢的而且没法改道（见日志里的 HC decode graph 行），这个批大小的并发会慢一半，在意的话重启一次。"
+    fi
     exit 0
   fi
   sleep 10; t=$((t + 10))

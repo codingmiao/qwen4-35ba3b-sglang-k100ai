@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """qwen4-port：让海光版 SGLang 0.5.18 镜像认得 Qwen4-35B-A3B（并修掉 gfx928 上 QSA 内核的崩溃）。
 
-做法：包里带着在这个镜像上手移好的 34 个完整文件（files/）和其中 28 个的镜像原版（base/）。
+做法：包里带着在这个镜像上手移好的 40 个完整文件（files/）和其中 33 个的镜像原版（base/）。
 apply 之前逐个核对容器里已安装文件的 sha256：
   - 等于 base/ 的 → 是这个镜像的原文件，备份后整体替换；
   - 等于 files/ 的 → 已经打过，跳过；
@@ -59,6 +59,7 @@ PROBES = [
     ("sglang.srt.layers.attention.qsa.mqa", ["triton_qsa_mqa_prefill", "_use_triton_qsa_mqa_prefill"]),
     ("sglang.srt.layers.hc_mix_triton", ["fused_hc_mix", "fused_hc_mix_supported", "hc_norm_gate_supported"]),
     ("sglang.srt.layers.hc_ple_conv", ["hc_ple_short_conv", "can_fuse_ple_short_conv"]),
+    ("sglang.srt.layers.hc_sparse_prefill", ["hc_sparse_prefill", "hc_sparse_prefill_warmup", "HC_SPARSE_PREFILL_ENABLED"]),
     ("sglang.srt.layers.hcu_small_moe", ["small_moe_block", "small_moe_enabled"]),
     ("sglang.srt.layers.hyperconnection", ["GatedResidual", "_mix_compute_fast"]),
     ("sglang.srt.layers.logits_processor", ["lm_head_vec_supported", "lm_head_vec"]),
@@ -67,6 +68,8 @@ PROBES = [
     ("sglang.srt.layers.sampler", ["Sampler"]),
     ("sglang.srt.sampling.sampling_batch_info", ["SamplingBatchInfo"]),
     ("sglang.srt.models.qwen4_exp", []),
+    ("sglang.srt.model_executor.runner.decode_cuda_graph_runner",
+     ["HC_GRAPH_ROUTING", "_hc_time_decode_graphs", "_hc_slow_graph_sizes", "_hc_graph_routing", "_hc_decide_graph_routing"]),
 ]
 PROBE_SCRIPT = r"""
 import sys
@@ -77,6 +80,27 @@ assert "qwen4" in c.QWEN4_MODEL_TYPES, c.QWEN4_MODEL_TYPES
 assert FunctionCallParser.ToolCallParserEnum.get("qwen4") is not None, "tool-call 解析器里没有 qwen4"
 assert ReasoningParser.DetectorMap.get("qwen4") is not None, "reasoning 解析器里没有 qwen4"
 print("probe-ok")
+"""
+
+# [3/5] 用：一个进程里按顺序导入全部模块（torch 和 sglang 只导一遍）。单独起进程逐个导入也测过，
+# 每个进程光 import 就要二十几秒，27 个模块要 13 分钟；合在一起半分钟左右。
+PROBE_ALL = r"""
+import importlib, sys, time, traceback
+bad = []
+for mod, names in PROBES_HERE:
+    t = time.time()
+    try:
+        m = importlib.import_module(mod)
+        for n in names:
+            getattr(m, n)
+    except Exception:
+        bad.append(mod)
+        print("FAIL  %s" % mod)
+        traceback.print_exc(file=sys.stdout)
+    else:
+        print("ok    %s  (%.1fs)" % (mod, time.time() - t))
+print("probes-done %d/%d" % (len(PROBES_HERE) - len(bad), len(PROBES_HERE)))
+sys.exit(1 if bad else 0)
 """
 
 # 状态
@@ -384,6 +408,42 @@ def tail(text, n=12):
     return "\n".join("      " + ln[:200] for ln in lines[-n:])
 
 
+def probe_modules(env, cwd, probes):
+    """导入探针。先在一个进程里按顺序导入全部（模块名, 要有的属性名）；合在一起导不进的，再各自单独起进程导一遍，
+    分清是“本身导不进”还是“和别的模块一起导入时才失败”（两种都算问题）。返回 [(模块, "alone" | "together" | "crashed", 输出)]。"""
+    script = "PROBES_HERE = %r\n" % (probes,) + PROBE_ALL
+    rc, out, err = run([sys.executable, "-c", script], env, cwd, 900)
+    if rc == 0 and "probes-done %d/%d" % (len(probes), len(probes)) in out:
+        return []
+    lines = out.splitlines()
+    bad = [ln.split()[1] for ln in lines if ln.startswith("FAIL ")]
+    if not bad:
+        # 进程没走到最后就退了（超时、段错误之类）：没有逐个模块的结果，全部单独起进程再查一遍
+        bad = [mod for mod, _ in probes]
+    failed = []
+    for mod, names in probes:
+        if mod not in bad:
+            continue
+        code = f"import importlib\nm = importlib.import_module({mod!r})\n" + "".join(f"getattr(m, {n!r})\n" for n in names)
+        rc2, out2, err2 = run([sys.executable, "-c", code], env, cwd, 600)
+        if rc2 != 0:
+            failed.append((mod, "alone", err2 or out2))
+            continue
+        if "probes-done" not in out:
+            continue
+        # 单独能导入、合在一起才失败的：把合在一起那次的输出里属于这个模块的那一段拿出来
+        sect, keep = [], False
+        for ln in lines:
+            if ln.startswith(("ok ", "FAIL ", "probes-done")):
+                keep = ln.startswith("FAIL ") and ln.split()[1] == mod
+            elif keep:
+                sect.append(ln)
+        failed.append((mod, "together", "\n".join(sect)))
+    if not failed and rc != 0:
+        failed.append(("全部模块", "crashed", (err or out)[-2000:]))
+    return failed
+
+
 def stage_runtime(kit, quick):
     """在覆盖层上做导入探针 / 上游单测 / GPU 内核自检。全程不写安装目录。"""
     problems = []
@@ -403,14 +463,12 @@ def stage_runtime(kit, quick):
             problems.append("导入探针失败（torch 导不进来就先 source /opt/dtk/env.sh，并在 /tmp 下跑）")
             print(tail(err or out))
         else:
-            failed = []
-            for mod, names in PROBES:
-                code = f"import importlib\nm = importlib.import_module({mod!r})\n" + "".join(f"getattr(m, {n!r})\n" for n in names)
-                rc, out, err = run([sys.executable, "-c", code], env, work, 600)
-                if rc != 0:
-                    failed.append(mod)
-                    problems.append(f"导入 {mod} 失败")
-                    print(f"      {mod}\n" + tail(err, 6))
+            failed = probe_modules(env, work, PROBES)
+            why = {"alone": "单独起进程也导不进", "together": "单独起进程能导入，和别的模块一起导入时才失败",
+                   "crashed": "每个模块单独起进程都能导入，合在一个进程里导入时进程异常退出（超时或崩了）"}
+            for mod, kind, text in failed:
+                problems.append(f"导入 {mod} 失败（{why[kind]}）")
+                print(f"      {mod}：{why[kind]}\n" + tail(text, 8))
             print(f"      {len(PROBES) - len(failed)}/{len(PROBES)} 个模块都能导入，qwen4 解析器已登记")
         if quick:
             print("[4/5] 上游单测      --quick 跳过")
@@ -427,7 +485,7 @@ def stage_runtime(kit, quick):
         if rc != 0:
             problems.append("上游单测没全过")
         # 4) GPU 内核
-        print("[5/5] 内核自检（QSA 稀疏注意力 + indexer 打分 + hc_mix 混合 + K/V FP4 舍入 + MoE 解码路径 + 少行数 MoE 整块融合 + indexer 融合内核 + 小批量 lm_head 向量内核 + 小批量线性层向量内核 + top-k / top-p 采样融合 + 稀疏注意力解码内核 + PLE 短卷积的 prefill 内核 + 索引器 top-k 的排序 / 并列定序，要编译 triton / tilelang：编译结果有缓存时 2~3 分钟，新容器里第一次要十几分钟）")
+        print("[5/5] 内核自检（QSA 稀疏注意力 + indexer 打分 + hc_mix 混合 + K/V FP4 舍入 + MoE 解码路径 + 少行数 MoE 整块融合 + indexer 融合内核 + indexer 解码打分 + 小批量 lm_head 向量内核 + 小批量线性层向量内核 + top-k / top-p 采样融合 + 稀疏注意力解码内核 + PLE 短卷积的 prefill 内核 + 索引器 top-k 的排序 / 并列定序 + 慢图改道的判定，要编译 triton / tilelang，要占一下卡；19 个自检脚本各起一个进程）")
         sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/attention/qsa/sparse_attn.py"))
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "qsa_gfx928_test.py"), "--expect-sha", sha], env, work, 1200)
         if rc == 2:
@@ -442,6 +500,12 @@ def stage_runtime(kit, quick):
         print(tail(out + err, 20))
         if rc == 1:
             problems.append("QSA indexer 打分的 Triton 路径自检没过")
+        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "qsa_idx_dec_test.py"), "--expect-sha", sha], env, work, 1200)
+        if rc == 2:
+            problems.append("内核自检环境不对")
+        print(tail(out + err, 20))
+        if rc == 1:
+            problems.append("QSA indexer 解码打分的 Triton 路径自检没过（和 tilelang 版不逐位相同，或编了不止一份）")
         sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/hc_mix_triton.py"))
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_mix_det_test.py"), "--expect-sha", sha], env, work, 1200)
         if rc == 2:
@@ -513,12 +577,13 @@ def stage_runtime(kit, quick):
         if rc == 1:
             problems.append("top-k / top-p / min-p 采样融合内核自检没过（保留集合、抽样、接线或 top_ks_cpu 的维护）")
         sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/hc_sparse_decode.py"))
-        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_sparse_decode_test.py"), "--expect-sha", sha], env, work, 1800)
+        sha_sa = sha256_file(os.path.join(FILES_DIR, "srt/layers/attention/qsa/sparse_attn.py"))
+        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_sparse_decode_test.py"), "--expect-sha", sha, "--expect-sha-qsa", sha_sa], env, work, 1800)
         if rc == 2:
             problems.append("内核自检环境不对")
         print(tail(out + err, 12))
         if rc == 1:
-            problems.append("稀疏注意力解码内核自检没过（对原内核的精度、分段规则、cuda graph、接线或开关）")
+            problems.append("稀疏注意力解码内核自检没过（对原内核的精度、分段规则、cuda graph、接线、开关，或 V 按 token 连续时的压实）")
         sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/hc_ple_conv.py"))
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_ple_conv_test.py"), "--expect-sha", sha], env, work, 1800)
         if rc == 2:
@@ -526,12 +591,26 @@ def stage_runtime(kit, quick):
         print(tail(out + err, 12))
         if rc == 1:
             problems.append("PLE 短卷积 prefill 内核自检没过（和原路径不逐位相同、不该接的情形没退回原路径、接线或开关）")
+        sha = sha256_file(os.path.join(FILES_DIR, "srt/layers/hc_sparse_prefill.py"))
+        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_sparse_prefill_test.py"), "--expect-sha", sha], env, work, 2400)
+        if rc == 2:
+            problems.append("内核自检环境不对")
+        print(tail(out + err, 12))
+        if rc == 1:
+            problems.append("稀疏注意力 prefill 内核自检没过（对 fp32 参考的精度、重复项、下标排法、阈值、接线或开关）")
         rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "topk_tie_test.py")], env, work, 1200)
         if rc == 2:
             problems.append("内核自检环境不对")
         print(tail(out + err, 20))
         if rc == 1:
             problems.append("索引器 top-k 排序 / 并列定序自检没过（和参考不逐个相同，或连调 30 遍不一样）")
+        sha = sha256_file(os.path.join(FILES_DIR, "srt/model_executor/runner/decode_cuda_graph_runner.py"))
+        rc, out, err = run([sys.executable, os.path.join(TESTS_DIR, "hc_graph_routing_test.py"), "--expect-sha", sha], env, work, 600)
+        if rc == 2:
+            problems.append("内核自检环境不对")
+        print(tail(out + err, 12))
+        if rc == 1:
+            problems.append("慢图改道自检没过（判慢图、改道表或接线）")
     finally:
         shutil.rmtree(work, ignore_errors=True)
     return problems

@@ -33,6 +33,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     is_fp8_kv_dtype,
     qwen_sparse_fa2_cu_seqlens_triton,
+    qwen_sparse_kv_compact_hnd_triton,
     qwen_sparse_kv_extraction_compact_hcu_fa_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_valid_counts_triton,
@@ -41,6 +42,12 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_packed_decode_triton,
 )
 from sglang.srt.layers.hc_sparse_decode import hc_sparse_decode
+from sglang.srt.layers.hc_sparse_prefill import (
+    HC_SPARSE_PREFILL_CHECK,
+    HC_SPARSE_PREFILL_ENABLED,
+    hc_sparse_prefill,
+    hc_sparse_prefill_warmup,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.utils import is_cuda, is_hip
 
@@ -260,6 +267,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         self._trtllm_workspace = None
         self._graph_extend_lens = None
         self._graph_extend_lens_pin = None
+        # 移植包：把稀疏注意力 prefill 内核的两个 Triton 内核在引擎初始化时编好（服务开始后第一次用到新的变体会卡住引擎几秒）
+        hc_sparse_prefill_warmup()
 
     @staticmethod
     def _kv_descales(layer, kv_dtype: torch.dtype) -> Tuple[float, float]:
@@ -628,6 +637,8 @@ class QwenSparseAttnBackend(AttentionBackend):
         # Prefix sharing is page-granular and the page is a ratio
         # multiple, so a matched prefix always covers whole groups. A
         # misaligned prefix would leave a shared group half-written.
+        # A decoding row folded in by --enable-mixed-chunk has an arbitrary
+        # prefix and trips this; that mode is not supported by this backend.
         torch._assert_async((prefix_lens % ratio == 0).all())
         # Each row spans at most ceil(extend_len / ratio) blocks, so the
         # token count and row count bound the plan without a sync.
@@ -1437,6 +1448,48 @@ class QwenSparseAttnBackend(AttentionBackend):
         slots = metadata.token_slot_table[sequence_ids[:, None], safe]
         return torch.where(valid, slots, torch.full_like(slots, -1)).to(torch.int32)
 
+    def _hc_sparse_prefill_or(
+        self,
+        q: torch.Tensor,
+        k_packed: torch.Tensor,
+        v_packed: torch.Tensor,
+        topk_indices: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        extend_lens,
+        sequence_lens,
+        run_original,
+    ) -> torch.Tensor:
+        """移植包：prefill 的稀疏注意力先走 layers/hc_sparse_prefill.py（一块 16 行共享 key 的精确稀疏注意力，
+        结果和逐行算的一样、不逐位相同）。开关关掉或者形状 / 行数不适用时它返回 None，再调 run_original() 走原来的内核。
+        SGLANG_HC_SPARSE_PREFILL_CHECK=1（只做排查，很慢）：两条都算，记最大差，用新内核的。"""
+        output = (
+            hc_sparse_prefill(
+                q,
+                k_packed,
+                v_packed,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                extend_lens,
+                sequence_lens,
+                1.0 / 16,
+            )
+            if HC_SPARSE_PREFILL_ENABLED
+            else None
+        )
+        if HC_SPARSE_PREFILL_CHECK and output is not None:
+            reference = run_original()
+            logger.info(
+                "hc_sparse_prefill: %d 行，最长序列 %d，和原路径的最大差 %.6f",
+                output.shape[0],
+                max(sequence_lens),
+                float((reference.float() - output.float()).abs().max()),
+            )
+        if output is None:
+            output = run_original()
+        return output
+
     def forward_extend(
         self,
         q: torch.Tensor,
@@ -1500,14 +1553,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             (1, 0),
         ).contiguous()
         if not any(prefix_lens):
-            output = sparse_gqa_fwd_interface_triton(
-                q.contiguous(),
-                k[:num_valid_rows].contiguous(),
-                v[:num_valid_rows].contiguous(),
-                max(sequence_lens, default=1),
+            # 移植包：行数够多时走 hc_sparse_prefill.py（没有前缀时 K/V 就是这一批自己的行，下标表也是请求内的 token 号）
+            no_prefix_k = k[:num_valid_rows].contiguous()
+            no_prefix_v = v[:num_valid_rows].contiguous()
+            output = self._hc_sparse_prefill_or(
+                q,
+                no_prefix_k,
+                no_prefix_v,
                 topk_indices,
                 cu_seqlens_q,
-                layer.scaling,
+                cu_seqlens_q,
+                extend_lens,
+                sequence_lens,
+                lambda: sparse_gqa_fwd_interface_triton(
+                    q.contiguous(),
+                    no_prefix_k,
+                    no_prefix_v,
+                    max(sequence_lens, default=1),
+                    topk_indices,
+                    cu_seqlens_q,
+                    layer.scaling,
+                ),
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -1563,15 +1629,26 @@ class QwenSparseAttnBackend(AttentionBackend):
                     **fa_kwargs,
                 )
             else:
-                output = sparse_gqa_attn_func(
-                    q.contiguous(),
+                # 移植包：行数够多时走 hc_sparse_prefill.py，返回 None 再用厂商内核
+                output = self._hc_sparse_prefill_or(
+                    q,
                     k_packed,
                     v_packed,
                     topk_indices,
                     cu_seqlens_q,
                     cu_seqlens_k,
-                    sequence_lens_tensor,
-                    **fa_kwargs,
+                    extend_lens,
+                    sequence_lens,
+                    lambda: sparse_gqa_attn_func(
+                        q.contiguous(),
+                        k_packed,
+                        v_packed,
+                        topk_indices,
+                        cu_seqlens_q,
+                        cu_seqlens_k,
+                        sequence_lens_tensor,
+                        **fa_kwargs,
+                    ),
                 )
         else:
             output = sparse_gqa_fwd_interface_triton_ck(
@@ -1607,6 +1684,8 @@ class QwenSparseAttnBackend(AttentionBackend):
 
         HCU FA remains the pool layout (pages, heads, page, dim) / (pages, heads, dim, page).
         QSA only maps that layout onto packed NHD rows; it does not change the pool.
+        With SGLANG_USE_HND_KVCACHE the pool is (pages, heads, page, dim) for both K and V
+        ("hnd"): same gather, V is token-contiguous, so compaction reads 256x fewer cache lines.
         """
         page_size = int(getattr(self.token_to_kv_pool, "page_size", 1) or 1)
         if k_buffer.ndim == 3 and v_buffer.ndim == 3:
@@ -1663,6 +1742,26 @@ class QwenSparseAttnBackend(AttentionBackend):
         layout, _, _, page_size = self._qsa_kv_meta(k_buffer, v_buffer)
         if layout == "hcu_fa":
             qwen_sparse_kv_extraction_compact_hcu_fa_triton(
+                k_buffer,
+                v_buffer,
+                req_to_token,
+                req_indices,
+                topk_indices,
+                sequence_lens,
+                cu_k,
+                packed_k,
+                packed_v,
+                batch,
+                topk,
+                page_size,
+                k_scale=k_scale,
+                v_scale=v_scale,
+            )
+            return
+        if layout == "hnd":
+            # 移植包：池子开 SGLANG_USE_HND_KVCACHE（K、V 都按 token 连续）。同一个内核、结果逐位相同；
+            # 服务里 64k 上下文的 A/B 见 sparse_attn.py 里 qwen_sparse_kv_compact_hnd_triton 的说明。下面镜像的通用内核不再走
+            qwen_sparse_kv_compact_hnd_triton(
                 k_buffer,
                 v_buffer,
                 req_to_token,

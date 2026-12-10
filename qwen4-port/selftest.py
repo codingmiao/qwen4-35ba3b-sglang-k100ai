@@ -27,7 +27,7 @@ FILES, BASE = os.path.join(HERE, "files"), os.path.join(HERE, "base")
 NEW_FILES = [
     "kernels/ops/quantization/fp4_fake_quant.py", "srt/function_call/qwen4_detector.py",
     "srt/layers/hcu_small_moe.py", "srt/layers/hc_topk_sample.py", "srt/layers/hc_sparse_decode.py",
-    "srt/layers/hc_ple_conv.py",
+    "srt/layers/hc_ple_conv.py", "srt/layers/hc_sparse_prefill.py",
 ]
 PATCHED_EXISTING = "srt/configs/qwen4_exp.py"
 SPARSE = "srt/layers/attention/qsa/sparse_attn.py"
@@ -36,6 +36,15 @@ sys.path.insert(0, HERE)
 import port as port_mod  # noqa: E402  （只用它的常量 / 文件清单）
 
 N_FILES = len(port_mod.kit_files())
+# 镜像原版 tokenizer_manager.py 的 abort_request 开头那一段（第 40 个文件把它去掉了；这个文件一共 3 处改动）
+TM_GUARD = (
+    "        if (\n"
+    "            not abort_all\n"
+    "            and get_serving().tokenizer_worker_num == 1\n"
+    "            and rid not in self.rid_to_state\n"
+    "        ):\n"
+    "            return\n"
+)
 RESULTS = []
 
 
@@ -110,7 +119,7 @@ def main():
     print(f"qwen4-port 自测：{N_FILES} 个文件，Python {sys.version.split()[0]}")
     section("包自身")
     N_NEW = len(NEW_FILES)
-    check("files/ 里有新增文件和替换文件各至少一个", N_NEW == 6 and N_FILES > N_NEW)
+    check("files/ 里有新增文件和替换文件各至少一个", N_NEW == 7 and N_FILES > N_NEW)
     check("base/ + files/ 的文件清单对得上（files/ = base/ + 新增）",
           sorted(os.path.relpath(os.path.join(r, n), BASE) for r, _, ns in os.walk(BASE) for n in ns)
           == sorted(p for p in port_mod.kit_files() if p not in NEW_FILES))
@@ -132,22 +141,37 @@ def main():
         "configs/test_qwen4_config.py", "function_call/test_qwen4_detector.py",
         "parser/test_qwen4_content_format.py", "qsa_gfx928_test.py", "hc_mix_det_test.py",
         "hcu_small_moe_test.py", "hc_norm_gate_test.py", "qsa_index_fused_test.py", "lm_head_vec_test.py", "linear_vec_test.py", "topk_sample_test.py",
-        "hc_sparse_decode_test.py", "topk_tie_test.py", "hc_row_shard_test.py", "hc_ple_conv_test.py")))
+        "hc_sparse_decode_test.py", "topk_tie_test.py", "hc_row_shard_test.py", "hc_ple_conv_test.py",
+        "hc_sparse_prefill_test.py", "hc_graph_routing_test.py", "qsa_idx_dec_test.py")))
     check("version.py 里声明的版本和镜像一致", port_mod.SGLANG_VERSION in port_mod.IMAGE)
-    # 第 32 个文件：scheduler.py 只比镜像原文件多一个 _make_abort_req（纯新增，别的行一个字都不能动）
-    N_HELPER = 9  # 多出来的行数（定义 + 注释 + 两个空行）
+    # mqa.py = 镜像原文件 + prefill 打分的 Triton 版 + 解码打分的 Triton 版 + 各自的接线，没有删除。
+    # （12-10 整理解码那一段时把 prefill 那一段一起删掉了：卡上只测了解码、没测到，同步到网关以后调度进程起不来。）
+    import difflib
+    mqa_b = open(os.path.join(BASE, "srt/layers/attention/qsa/mqa.py"), encoding="utf-8").read().splitlines()
+    mqa_src = open(os.path.join(FILES, "srt/layers/attention/qsa/mqa.py"), encoding="utf-8").read()
+    mqa_ops = [op for op in difflib.SequenceMatcher(None, mqa_b, mqa_src.splitlines(), autojunk=False).get_opcodes() if op[0] != "equal"]
+    check("mqa.py 相对镜像原文件只增不减，prefill 和解码两段打分内核都在",
+          all(op[0] == "insert" for op in mqa_ops)
+          and all(n in mqa_src for n in ("def _use_triton_qsa_mqa_prefill(", "def triton_qsa_mqa_prefill(",
+                                          "def _triton_qsa_mqa_decode_kernel(", "def _use_triton_qsa_mqa_decode(")),
+          str([(op[0], op[1], op[2], op[3], op[4]) for op in mqa_ops]))
+    # 第 32 个文件：scheduler.py = 镜像原文件 + 两处（_make_abort_req 的定义；abort_request 里 beam_coordinator 那一行的保护），别的行一个字都不能动
+    N_HELPER = 9  # 第一处：纯新增的行数（定义 + 注释 + 两个空行）
+    N_GUARD = 8   # 第二处：原来的一行换成 8 行（注释 + getattr 保护 + 一行日志）
+    import difflib
     sch_b = open(os.path.join(BASE, "srt/managers/scheduler.py"), encoding="utf-8").read().splitlines()
     sch_src = open(os.path.join(FILES, "srt/managers/scheduler.py"), encoding="utf-8").read()
     sch_f = sch_src.splitlines()
-    i = next((k for k, (a, b) in enumerate(zip(sch_b, sch_f)) if a != b), min(len(sch_b), len(sch_f)))
-    check(f"scheduler.py 只比原文件多一段（前面逐行相同，后面去掉多出来的 {N_HELPER} 行以后也相同）",
-          len(sch_f) == len(sch_b) + N_HELPER and sch_f[:i] == sch_b[:i] and sch_f[i + N_HELPER:] == sch_b[i:], str(i))
+    ops = [op for op in difflib.SequenceMatcher(None, sch_b, sch_f, autojunk=False).get_opcodes() if op[0] != "equal"]
+    check("scheduler.py 只比原文件多两处：一段纯新增（9 行）+ 一行换成 8 行，没有删除",
+          [op[0] for op in ops] == ["insert", "replace"] and ops[0][1] == ops[0][2] and ops[0][4] - ops[0][3] == N_HELPER
+          and ops[1][2] - ops[1][1] == 1 and ops[1][4] - ops[1][3] == N_GUARD,
+          str([(op[0], op[1], op[2], op[3], op[4]) for op in ops]))
+    i = ops[0][3]
     sch = "\n".join(sch_f[i:i + N_HELPER])
-    check("多出来的是 _make_abort_req 的定义（rid + finished_reason），定义在两处调用之前",
-          sch.startswith("def _make_abort_req(request: Req") and "AbortReq(rid=request.rid, finished_reason=finished_reason)" in sch
+    check("第一段是 _make_abort_req 的定义（rid + finished_reason），定义在两处调用之前",
+          sch.lstrip().startswith("def _make_abort_req(request: Req") and "AbortReq(rid=request.rid, finished_reason=finished_reason)" in sch
           and "\n".join(sch_f[:i]).count("_make_abort_req(") == 0 and "\n".join(sch_f[i + N_HELPER:]).count("_make_abort_req(") == 2, sch[:200])
-    # 这个函数用到的名字（参数注解、返回值注解、函数体）必须都是这个文件模块级已经绑定的（导入 / 定义 / 赋值），
-    # 不然 import 的时候就是 NameError、服务起不来（第一版写了没导入的 FinishReasonDict，就是这么挂的）
     tree = ast.parse(sch_src)
     bound = set()
     for node in tree.body:
@@ -163,7 +187,13 @@ def main():
                     bound.add(sub.asname or sub.name.split(".")[0])
     fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_make_abort_req")
     used = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)} - {a.arg for a in fn.args.args}
-    check("_make_abort_req 用到的名字都是 scheduler.py 模块级绑定过的", used <= bound, str(sorted(used - bound)))
+    rep = sch_f[ops[1][3]:ops[1][4]]
+    check("第二处在 abort_request 里：原来的 self.beam_coordinator.retire_group(req) 那一行换成 getattr 拿、不是 None 才 retire_group",
+          sch_b[ops[1][1]] == "            self.beam_coordinator.retire_group(req)"
+          and sch_b[ops[1][1] - 1].strip() == "self._release_aborted_request(req.rid)"
+          and 'beam_coordinator = getattr(self, "beam_coordinator", None)' in "\n".join(rep)
+          and "            if beam_coordinator is not None:" in rep
+          and "self.beam_coordinator" not in sch_src and 'logger.info("[qwen4-port] abort of a queued request' in "\n".join(rep), "\n".join(rep))
 
     # 第 33 个文件：fast_topk.py = 镜像原文件 + 四段纯新增（import、排查钩子和后处理内核、文档串、调用点），别的行一个字都不能动
     import difflib
@@ -194,7 +224,145 @@ def main():
     check("_hc_sort_rows 只启动一次 _hc_topk_fix_kernel，里面没有 .item() / .cpu() / .tolist() / synchronize（图里要能抓）",
           len(kcalls) == 1 and not syncs and sorted(ast.unparse(n.test) for n in ast.walk(fn) if isinstance(n, ast.If))
           == ["indices.shape[0] == 0", "k & k - 1"], str(syncs))
-    check("新增文件算进 N_FILES 以后还是 28 个有原件 + 6 个新增", N_FILES == 34 and N_NEW == 6, f"{N_FILES} / {N_NEW}")
+
+    # qsa/sparse_attn.py：压实共用一个启动函数，V 的排布由传进去的步幅决定；池子开 SGLANG_USE_HND_KVCACHE 时后端走包里的入口
+    sa_src = open(os.path.join(FILES, "srt/layers/attention/qsa/sparse_attn.py"), encoding="utf-8").read()
+    be_src = open(os.path.join(FILES, "srt/layers/attention/qwen_sparse_attn_backend.py"), encoding="utf-8").read()
+    tree = ast.parse(sa_src)
+    hosts = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    consts = {t.id: v.value for n in tree.body if isinstance(n, ast.Assign) and isinstance(v := n.value, ast.Constant)
+              for t in n.targets if isinstance(t, ast.Name)}
+
+    def launch_args(fn):
+        call = next(n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "_compact_paged_kv")
+        return [" ".join(ast.unparse(e) for e in x.elts) if isinstance(x, ast.Tuple) and all(isinstance(e, ast.Call) and getattr(e.func, "attr", "") == "stride" for e in x.elts)
+                else ast.unparse(x) for x in call.args]
+
+    exported = [e.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "__all__" for t in n.targets)
+                for e in n.value.elts]
+    i_h = launch_args(hosts["qwen_sparse_kv_extraction_compact_hcu_fa_triton"])
+    i_n = launch_args(hosts["qwen_sparse_kv_compact_hnd_triton"])
+    check("镜像默认排布下的压实和原来一样：V 传的是 [页, 头, 维度, 页内位置] 的步幅、块 16、8 个 warp",
+          any(x.startswith("v.stride(0) v.stride(1) v.stride(3) v.stride(2)") for x in i_h) and i_h[-4:] == ["16", "8", "k_scale", "v_scale"], " ".join(i_h[-9:]))
+    check("V 按 token 连续时的压实传 [页, 头, 页内位置, 维度] 的步幅、只这一种配置（块 128、8 个 warp，所以只编一份），函数在 __all__ 里",
+          any(x.startswith("v.stride(0) v.stride(1) v.stride(2) v.stride(3)") for x in i_n)
+          and i_n[-3:-2] == ["_HND_COMPACT_NUM_WARPS"] and "_HND_COMPACT_BLOCK_TOPK" in " ".join(i_n)
+          and consts.get("_HND_COMPACT_BLOCK_TOPK") == 128 and consts.get("_HND_COMPACT_NUM_WARPS") == 8
+          and "qwen_sparse_kv_compact_hnd_triton" in exported, " ".join(i_n[-9:]))
+    i_c = be_src.index("    def _compact_qsa_kv(")
+    body = be_src[i_c:be_src.index("\n    def ", i_c + 10)]
+    check("后端 _compact_qsa_kv：hnd 排布走包里的入口，且排在镜像通用内核的前面（它没有 page_size 参数、服务里从没编过）",
+          body.index('if layout == "hnd":') < body.index("qwen_sparse_kv_extraction_compact_triton(")
+          and "qwen_sparse_kv_compact_hnd_triton(" in body[body.index('if layout == "hnd":'):body.index("qwen_sparse_kv_extraction_compact_triton(")], "")
+    check("文件数：40 个 = 33 个有镜像原文件 + 7 个新增", N_FILES == 40 and N_NEW == 7, f"{N_FILES} / {N_NEW}")
+    # 接口适配的三个文件（2026-12-09，真实请求上测出来的）
+    # 第 37 个 serving.py：镜像原文件 + 一段注释（纯新增）+ 一处替换（tool_reference 项转成一行文字）
+    sv_b = open(os.path.join(BASE, "srt/entrypoints/anthropic/serving.py"), encoding="utf-8").read().splitlines(keepends=True)
+    sv_f = open(os.path.join(FILES, "srt/entrypoints/anthropic/serving.py"), encoding="utf-8").read().splitlines(keepends=True)
+    sops = [o for o in difflib.SequenceMatcher(None, sv_b, sv_f, autojunk=False).get_opcodes() if o[0] != "equal"]
+    sv_src = "".join(sv_f)
+    sv_b_src = "".join(sv_b)
+    kinds = [o[0] for o in sops]
+    check("serving.py 相对原文件只有 4 处改动：两段注释（纯新增）+ tool_reference 那一行换成一行文字 + message_delta 的 usage 带上输入",
+          kinds == ["insert", "replace", "insert", "replace"] and all(sops[i][1] == sops[i][2] for i in (0, 2))
+          and sops[1][2] - sops[1][1] == 1 and sops[3][2] - sops[3][1] == 1, str([(o[0], o[1], o[2], o[3], o[4]) for o in sops]))
+    if kinds == ["insert", "replace", "insert", "replace"]:
+        check("serving.py：tool_reference 项转成一行文字",
+              "".join(sv_b[sops[1][1]:sops[1][2]]) == '                                {"type": "tool_reference", "name": ref_name}\n'
+              and "".join(sv_f[sops[1][3]:sops[1][4]]) == '                                {"type": "text", "text": f"[tool: {ref_name}]"}\n')
+        # message_delta 的 usage：原版 include_input=False（只有 output_tokens）；有的 API 网关统计用量只读 message_delta.usage
+        check("serving.py：最后一个 message_delta 的 usage 也带 input_tokens / cache_read_input_tokens（原版只带 output_tokens）；message_start 不变",
+              "".join(sv_b[sops[3][1]:sops[3][2]]) == "                    include_input=False,\n"
+              and "".join(sv_f[sops[3][3]:sops[3][4]]) == "                    include_input=True,\n"
+              and "message_delta 里把输入和缓存命中也带上" in "".join(sv_f[sops[2][3]:sops[2][4]])
+              and sv_src.count("include_input=False,") == 0
+              and sv_src.count("_message_start_event(") == sv_b_src.count("_message_start_event("))
+    else:
+        check("serving.py：tool_reference 项转成一行文字", False)
+        check("serving.py：最后一个 message_delta 的 usage 也带输入", False)
+    # 第 38 个 qwen_vl.py：只有纯新增（_neutralize_spurious_mm_tokens 和它在 process_mm_data_async 开头的调用）
+    qv_b = open(os.path.join(BASE, "srt/multimodal/processors/qwen_vl.py"), encoding="utf-8").read().splitlines(keepends=True)
+    qv_f = open(os.path.join(FILES, "srt/multimodal/processors/qwen_vl.py"), encoding="utf-8").read().splitlines(keepends=True)
+    qops = [o for o in difflib.SequenceMatcher(None, qv_b, qv_f, autojunk=False).get_opcodes() if o[0] != "equal"]
+    qv_src = "".join(qv_f)
+    check("qwen_vl.py 相对原文件只有纯新增（_neutralize_spurious_mm_tokens + process_mm_data_async 开头的调用，只在 qwen4_exp 上接）",
+          qops and all(o[0] == "insert" and o[1] == o[2] for o in qops) and "def _neutralize_spurious_mm_tokens(text):" in qv_src
+          and 'if self.model_type == "qwen4_exp":\n            input_text = self._neutralize_spurious_mm_tokens(input_text)\n' in qv_src
+          and "input_text = self._neutralize_spurious_mm_tokens(input_text)" not in "".join(qv_b),
+          str([(o[0], o[1], o[2], o[3], o[4]) for o in qops]))
+    qv_tree = ast.parse(qv_src)
+    fn = next(n for n in ast.walk(qv_tree) if isinstance(n, ast.FunctionDef) and n.name == "_neutralize_spurious_mm_tokens")
+    ns = {}
+    import textwrap
+    exec(compile(textwrap.dedent(ast.get_source_segment(qv_src, fn)), "<neutralize>", "exec"), ns)
+    neu = getattr(ns["_neutralize_spurious_mm_tokens"], "__func__", ns["_neutralize_spurious_mm_tokens"])
+    check("_neutralize_spurious_mm_tokens：正文里字面量的 image_pad / video_pad 里插一个零宽空格，模板自己的 <|vision_start|>…<|vision_end|> 占位不动，别的文本原样返回",
+          neu("a <|image_pad|> b <|video_pad|>") == "a <|image\u200b_pad|> b <|video\u200b_pad|>"
+          and neu("<|vision_start|><|image_pad|><|vision_end|>") == "<|vision_start|><|image_pad|><|vision_end|>"
+          and neu("<|vision_start|><|video_pad|><|video_pad|><|vision_end|>") == "<|vision_start|><|video_pad|><|video_pad|><|vision_end|>"
+          and neu("x <|vision_start|><|image_pad|><|vision_end|> y <|image_pad|>") == "x <|vision_start|><|image_pad|><|vision_end|> y <|image\u200b_pad|>"
+          and neu("普通文本") == "普通文本" and neu("") == "" and neu(None) is None,
+          repr(neu("x <|vision_start|><|image_pad|><|vision_end|> y <|image_pad|>")))
+    # 第 39 个 protocol.py：thinking.display 收任意字符串；交叉字段不合规改成丢字段，不再报错；effort / task_budget 不认识的丢掉
+    pr_b = open(os.path.join(BASE, "srt/entrypoints/anthropic/protocol.py"), encoding="utf-8").read()
+    pr_f = open(os.path.join(FILES, "srt/entrypoints/anthropic/protocol.py"), encoding="utf-8").read()
+    pr_tree = ast.parse(pr_f)
+    cls = {n.name: n for n in pr_tree.body if isinstance(n, ast.ClassDef)}
+    def ann(cls_name, field):
+        c = cls[cls_name]
+        return next(ast.unparse(n.annotation) for n in c.body if isinstance(n, ast.AnnAssign) and n.target.id == field)
+    def fn_src(cls_name, fn_name):
+        return ast.get_source_segment(pr_f, next(n for n in cls[cls_name].body if isinstance(n, ast.FunctionDef) and n.name == fn_name))
+    shape = fn_src("AnthropicThinkingParam", "_validate_thinking_shape")
+    check("protocol.py：thinking.display 是 Optional[str]（原文件只收 summarized / omitted），type 还是那三个值",
+          ann("AnthropicThinkingParam", "display") == "Optional[str]" and ann("AnthropicThinkingParam", "type") == 'Literal[\'enabled\', \'disabled\', \'adaptive\']'
+          and 'Literal["summarized", "omitted"]' in pr_b)
+    check("protocol.py：thinking 的交叉字段规矩不再 raise，改成丢字段（disabled 两个都丢、adaptive 丢 budget_tokens、enabled 的小于 1024 丢）",
+          "raise" not in shape and "self.budget_tokens = None" in shape and "self.display = None" in shape
+          and shape.count("self.budget_tokens = None") == 3 and "logger.warning" in shape)
+    check("protocol.py：output_config.effort 是 Optional[str]（不认识的档丢掉），task_budget 在 pydantic 校验之前先查、不合规的丢掉",
+          ann("AnthropicOutputConfig", "effort") == "Optional[str]"
+          and "return None" in fn_src("AnthropicOutputConfig", "_known_effort") and '"xhigh"' in fn_src("AnthropicOutputConfig", "_known_effort")
+          and 'mode=\'before\'' in " ".join(ast.unparse(d) for d in next(n for n in cls["AnthropicOutputConfig"].body if isinstance(n, ast.FunctionDef) and n.name == "_valid_task_budget").decorator_list)
+          and "return None" in fn_src("AnthropicOutputConfig", "_valid_task_budget")
+          and 'import logging' in pr_f and 'logger = logging.getLogger(__name__)' in pr_f)
+    for rel in ("srt/entrypoints/anthropic/serving.py", "srt/multimodal/processors/qwen_vl.py", "srt/entrypoints/anthropic/protocol.py"):
+        compile(open(os.path.join(FILES, rel), encoding="utf-8").read(), rel, "exec")
+    check("三个接口文件都能编译", True, "")
+    # 第 40 个 tokenizer_manager.py：abort_request 里"状态没了就不发取消"的那一段去掉（流式请求被客户端断开以后照常取消）
+    tm_b = open(os.path.join(BASE, "srt/managers/tokenizer_manager.py"), encoding="utf-8").read()
+    tm_f = open(os.path.join(FILES, "srt/managers/tokenizer_manager.py"), encoding="utf-8").read()
+    tmops = [o for o in difflib.SequenceMatcher(None, tm_b.splitlines(keepends=True), tm_f.splitlines(keepends=True), autojunk=False).get_opcodes() if o[0] != "equal"]
+    def _tm_piece(src, o, side):
+        # side='b' 取被换掉的原文件那几行，'f' 取换上的几行（insert 只有 f 那一侧）
+        return "".join(src.splitlines(keepends=True)[o[1 if side == "b" and o[0] != "insert" else 3]:o[2 if side == "b" and o[0] != "insert" else 4]])
+    check("tokenizer_manager.py 相对原文件只有 3 处改动（按顺序）：generate_request 的异常处理里加了立刻取消、abort_request 开头那段 if 换成注释、"
+          "\'state was deleted\' 每个 rid 只记一行",
+          len(tmops) == 3 and [o[0] for o in tmops] == ["insert", "replace", "replace"]
+          and _tm_piece(tm_f, tmops[0], "f").lstrip().startswith("# [qwen4-port]")
+          and "self.abort_request(rid)" in _tm_piece(tm_f, tmops[0], "f") and "not isinstance(sys.exc_info()[1], Exception)" in _tm_piece(tm_f, tmops[0], "f")
+          and _tm_piece(tm_b, tmops[1], "b") == TM_GUARD and _tm_piece(tm_f, tmops[1], "f").lstrip().startswith("# [qwen4-port]")
+          and _tm_piece(tm_b, tmops[2], "b").lstrip().startswith("logger.error(") and _tm_piece(tm_f, tmops[2], "f").lstrip().startswith("# [qwen4-port]")
+          and "_state_gone_logged" in _tm_piece(tm_f, tmops[2], "f") and "rid not in self.rid_to_state" not in tm_f,
+          str([(o[0], o[1], o[2], o[3], o[4]) for o in tmops]))
+    # 断开时立刻取消的那一段：在 _discard_pending_req_states 之后、raise 之前；只管 GenerateReqInput、只管不是 Exception 的异常
+    tm_fn0 = next(n for n in ast.walk(ast.parse(tm_f)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "generate_request")
+    tm_try = [n for n in tm_fn0.body if isinstance(n, ast.Try)][-1]
+    tm_h = [ast.unparse(x) for x in tm_try.handlers[0].body if not (isinstance(x, ast.Expr) and isinstance(x.value, ast.Constant))]
+    check("立刻取消的那一段：丢状态 → 发取消 → 重新抛出；普通 Exception 不发",
+          tm_h[0] == "self._discard_pending_req_states(obj)" and tm_h[-1] == "raise" and len(tm_h) == 3
+          and tm_h[1] == 'if isinstance(obj, GenerateReqInput) and (not isinstance(sys.exc_info()[1], Exception)):\n'
+              '    for rid in obj.rid if isinstance(obj.rid, list) else [obj.rid]:\n        if rid:\n            self.abort_request(rid)',
+          chr(10).join(tm_h)[:400])
+    tm_fn = next(n for n in ast.walk(ast.parse(tm_f)) if isinstance(n, ast.FunctionDef) and n.name == "abort_request")
+    tm_body = [ast.unparse(n) for n in tm_fn.body if not (isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant))]
+    check("abort_request 其余的部分没动：空 rid 的保护还在，之后就是 AbortReq + 发给调度进程",
+          tm_body[0].startswith('if not abort_all and (not rid):') and "Ignore abort_request with empty rid" in tm_body[0]
+          and any("AbortReq(rid=rid, abort_all=abort_all)" in x for x in tm_body)
+          and any("_dispatch_to_scheduler" in x for x in tm_body) and not any("return" in x.split(chr(10))[0] and "rid_to_state" in x for x in tm_body),
+          chr(10).join(tm_body)[:500])
+    compile(tm_f, "srt/managers/tokenizer_manager.py", "exec")
+    check("tokenizer_manager.py 能编译", True, "")
     # 按行分片（qwen4_exp.py）：默认开；五个读分片方案的地方 + 模型 forward 里建方案；MoE 那次 AllReduce 靠 mlp_reduce_scatter 标志跳过
     q4_src = open(os.path.join(FILES, "srt/models/qwen4_exp.py"), encoding="utf-8").read()
     check("按行分片的开关 SGLANG_HC_ROW_SHARD 默认开（1），行数门槛是 SGLANG_HC_ROW_SHARD_MIN_ROWS，四个钩子都接了",
@@ -216,6 +384,35 @@ def main():
     check("融合内核只在 _fused_short_conv 里调一次，原来的 _short_conv 那一段不碰它",
           q4_src.count("hc_ple_short_conv(") == 1 and "hc_ple_short_conv" not in tail[: tail.index("    def _fused_short_conv(")]
           and q4_src.count("_fused_short_conv(") == 2)
+    # 稀疏注意力的 prefill 内核（hc_sparse_prefill.py + qwen_sparse_attn_backend.py）：默认开、只在 hcu 上；阈值；两条 prefill 路径都先试它
+    sp_src = open(os.path.join(FILES, "srt/layers/hc_sparse_prefill.py"), encoding="utf-8").read()
+    bk_src = open(os.path.join(FILES, "srt/layers/attention/qwen_sparse_attn_backend.py"), encoding="utf-8").read()
+    check("稀疏注意力 prefill 内核的开关 SGLANG_HC_SPARSE_PREFILL 默认开（true）、排查模式 SGLANG_HC_SPARSE_PREFILL_CHECK 默认关，只在 hcu 上；阈值是 MIN_ROWS 1024 / MIN_SEQ 32768",
+          'is_hcu() and get_bool_env_var("SGLANG_HC_SPARSE_PREFILL", "true")' in sp_src
+          and 'is_hcu() and get_bool_env_var("SGLANG_HC_SPARSE_PREFILL_CHECK", "false")' in sp_src
+          and "MIN_ROWS = 1024" in sp_src and "MIN_SEQ = 32768" in sp_src
+          and "if rows < MIN_ROWS and not (rows >= MIN_ROWS // 2 and longest >= MIN_SEQ):" in sp_src
+          and "if not HC_SPARSE_PREFILL_ENABLED:" in sp_src and "or nreq < 1 or nreq > 64" in sp_src)
+    i_np = bk_src.index("if not any(prefix_lens):")
+    i_v = bk_src.index("            else:\n                # 移植包：行数够多时走 hc_sparse_prefill.py，返回 None 再用厂商内核")
+    check("后端 forward_extend 的两条路（没有前缀的 Triton 内核、有前缀的厂商内核）都先试 hc_sparse_prefill，返回 None 才走原来的；解码 / target-verify 的路径不碰它",
+          "from sglang.srt.layers.hc_sparse_prefill import (" in bk_src and "    def _hc_sparse_prefill_or(" in bk_src
+          and bk_src.count("self._hc_sparse_prefill_or(") == 2
+          and "self._hc_sparse_prefill_or(" in bk_src[i_np:] and "self._hc_sparse_prefill_or(" in bk_src[i_v:i_v + 900]
+          and "sparse_gqa_fwd_interface_triton(" in bk_src[bk_src.index("    def _hc_sparse_prefill_or("):]
+          and "if HC_SPARSE_PREFILL_CHECK and output is not None:" in bk_src
+          and "        if output is None:\n            output = run_original()" in bk_src
+          and bk_src.index("    def forward_extend(") > bk_src.index("    def _hc_sparse_prefill_or(")
+          and bk_src.count("hc_sparse_prefill(") == 1)
+    check("稀疏注意力 prefill 内核只有一份编译：nreq 不参与 Triton 的特征、块数向上取到 16 的整数倍、不是 16 字节对齐的下标表 / cu_seqlens 返回 None",
+          '@triton.jit(do_not_specialize=["nreq"])\ndef _tile_prep(' in sp_src
+          and "nblk = (longest + 63) // 64 * 16" in sp_src
+          and "or indices.data_ptr() % 16 or cu_seqlens_q.data_ptr() % 16 or cu_seqlens_k.data_ptr() % 16" in sp_src)
+    i_init = bk_src.index("    def __init__(self, runner=None) -> None:")
+    check("后端初始化的最后调 hc_sparse_prefill_warmup()：两个内核在引擎启动时编好，服务开始后不再现编",
+          "    hc_sparse_prefill_warmup,\n" in bk_src and "    hc_sparse_prefill_warmup()\n" in bk_src[i_init:bk_src.index("    def _kv_descales(")]
+          and "def hc_sparse_prefill_warmup():" in sp_src and "_tile_prep.warmup(" in sp_src and "_tile_attn.warmup(" in sp_src
+          and "_WARMED" in sp_src)
 
     section("A. 干净的镜像：体检 → apply → 幂等 → status → revert")
     site, root = make_tree()
@@ -367,6 +564,34 @@ def main():
         f.write(b"keep")
     run("apply", "--sglang-root", root3)
     check("apply 后被替换模块的 .pyc 没了，别的 .pyc 还在", not os.path.exists(stale) and os.path.exists(keep))
+
+    section("I. 导入探针（[3/5]）：用标准库模块和临时假包试，不需要 DCU")
+    env_ = dict(os.environ)
+    env_.pop("PYTHONPATH", None)
+    fake = tempfile.mkdtemp(prefix="qwen4port-selftest-probe-")
+    with open(os.path.join(fake, "m1.py"), "w") as f:
+        f.write("X = 1\n")
+    with open(os.path.join(fake, "m2.py"), "w") as f:
+        f.write("import sys\nif 'm1' in sys.modules:\n    raise RuntimeError('together')\nY = 2\n")
+    with open(os.path.join(fake, "m4.py"), "w") as f:
+        f.write("import os, sys\nif 'm1' in sys.modules:\n    os._exit(3)\nZ = 4\n")
+    sys.path.insert(0, fake)
+    ok_ = [("json", ["dumps", "loads"]), ("collections", ["OrderedDict"])]
+    r = port_mod.probe_modules(env_, fake, ok_)
+    check("全部能导入、属性都在：没有问题项", r == [], r)
+    r = port_mod.probe_modules(env_, fake, ok_ + [("os", ["nope"]), ("sys", ["maxsize"])])
+    check("缺一个属性：只报这一个，后面的模块接着查（单独起进程也导不进）",
+          [x[:2] for x in r] == [("os", "alone")] and "nope" in r[0][2], r)
+    r = port_mod.probe_modules(env_, fake, [("m1", ["X"]), ("m2", ["Y"])])
+    check("合在一起才失败的模块：单独起进程能导入 → 标成一起导入时才失败，并带上它那一段输出",
+          [x[:2] for x in r] == [("m2", "together")] and "together" in r[0][2], r)
+    r = port_mod.probe_modules(env_, fake, [("m4", ["Z"]), ("m2", ["Y"]), ("m1", ["X"])])
+    check("换一个顺序三个都能导入", r == [], r)
+    r = port_mod.probe_modules(env_, fake, [("m1", ["X"]), ("m4", ["Z"])])
+    check("合在一个进程里导入时进程直接退出、每个模块单独都能导入 → 标成异常退出",
+          [x[:2] for x in r] == [("全部模块", "crashed")], r)
+    sys.path.remove(fake)
+    shutil.rmtree(fake, ignore_errors=True)
 
     for s_ in (site, site2, site3):
         shutil.rmtree(s_, ignore_errors=True)

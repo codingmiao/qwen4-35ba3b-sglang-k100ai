@@ -4,7 +4,7 @@
 #   bash scripts/server.sh start      起服务，等到就绪（加载权重 + 建解码图要几分钟），然后退出，服务留在后台
 #   bash scripts/server.sh stop       停服务（按进程号逐个核对命令行以后再杀，不按名字乱杀）
 #   bash scripts/server.sh restart
-#   bash scripts/server.sh status     健康检查 + 补丁打了没有（33/33）
+#   bash scripts/server.sh status     健康检查 + 补丁打了没有（40/40）+ 解码图有没有慢的
 #   bash scripts/server.sh log        跟着看服务日志（Ctrl-C 只退出 tail，服务不受影响）
 #
 # 可改的环境变量：NAME（容器名，默认 qwen4-port）、GPUS（默认 0,1,2,3）、PORT（默认 30400）、
@@ -43,7 +43,7 @@ start)
     echo "端口 $PORT 上已经有服务在响应，不重复起。要重起先: bash scripts/server.sh stop"; exit 1
   fi
   MAP=$(pass_env TP CONTEXT_LENGTH MEM_FRACTION MAX_RUNNING DTYPE TOKENIZER_PATH TRUST_REMOTE_CODE LOAD_FORMAT EXTRA_ARGS \
-                        Q4_LM_ONLY Q4_GRAPH_ENV Q4_MOE_CONFIG_DIR LOG)
+                        Q4_LM_ONLY Q4_GRAPH_ENV Q4_HND_KV Q4_MOE_CONFIG_DIR LOG)
   docker exec "$NAME" rm -f "$LOG"
   # shellcheck disable=SC2086
   docker exec -d -w "$KIT" -e HIP_VISIBLE_DEVICES="$GPUS" -e MODEL_PATH="$MODEL_PATH" $MAP $EXTRA_DOCKER_ARGS \
@@ -97,6 +97,12 @@ status)
   if curl -fsS -m 5 "http://127.0.0.1:$PORT/health" > /dev/null 2>&1; then echo "健康检查: 正常（端口 $PORT）"; else echo "健康检查: 没有响应（端口 $PORT）"; fi
   # shellcheck disable=SC2086
   docker exec -e HIP_VISIBLE_DEVICES="$GPUS" -w /tmp "$NAME" python3 "$KIT/port.py" status
+  # 解码图每步耗时（每张图启动时量的一次）。slow 里只有 bs6、并且有 "bs6->bs8" 才是正常的；
+  # 慢的是最大的那张图（bs16，没法改道）时那一档并发只有一半速度，restart 一次。见 README"测速"。
+  tline="$(docker exec "$NAME" bash -c "grep -a 'HC decode graph timing' '$LOG' 2>/dev/null | head -n 1" || true)"
+  if [ -n "$tline" ]; then echo "${tline#*HC decode graph timing}   ← 解码图每步耗时（ms），slow = 慢的那张，-> = 改到哪张图上"; fi
+  n="$(docker exec "$NAME" bash -c "awk '/fired up/{f = 1} f && /to compile after serving started/ && /TP0\\]/' '$LOG' 2>/dev/null | wc -l" || true)"
+  echo "就绪以后现编的 Triton 内核: ${n:-?} 次（TP0 上数；0 最好，见 README 第 3 步"编译缓存"）"
   ;;
 log)
   docker exec "$NAME" tail -n 100 -f "$LOG"
