@@ -41,7 +41,7 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     sparse_gqa_fwd_interface_triton_ck,
     sparse_gqa_packed_decode_triton,
 )
-from sglang.srt.layers.hc_sparse_decode import hc_sparse_decode
+from sglang.srt.layers.hc_sparse_decode import hc_sparse_decode, hc_sparse_decode_paged
 from sglang.srt.layers.hc_sparse_prefill import (
     HC_SPARSE_PREFILL_CHECK,
     HC_SPARSE_PREFILL_ENABLED,
@@ -2007,6 +2007,27 @@ class QwenSparseAttnBackend(AttentionBackend):
             batch,
             topk,
         )
+        if is_hip() and layout == "hnd" and not is_fp8_kv_dtype(k_buffer.dtype):
+            # 移植包：池子按 token 连续存的时候，注意力内核直接按页表取数，省掉压实那一步
+            # （hc_sparse_decode.py 的 hc_sparse_decode_paged）；不适用就走下面「压实 + hc_sparse_decode」
+            hc_output = hc_sparse_decode_paged(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                (
+                    metadata.row_req_pool_indices
+                    if metadata.row_req_pool_indices is not None
+                    else forward_batch.req_pool_indices
+                ),
+                topk_indices,
+                sequence_lens,
+                valid_counts,
+                layer.scaling,
+                topk,
+            )
+            if hc_output is not None:
+                return hc_output.reshape(q.shape[0], -1)
         scratch_capacity = (
             self._cuda_graph_max_tokens * topk
             if metadata.is_cuda_graph

@@ -414,6 +414,22 @@ def main():
           and "def hc_sparse_prefill_warmup():" in sp_src and "_tile_prep.warmup(" in sp_src and "_tile_attn.warmup(" in sp_src
           and "_WARMED" in sp_src)
 
+    # 解码的稀疏注意力直接按页表取数（hc_sparse_decode.py 的 hc_sparse_decode_paged）：开关默认开；后端在压实之前调，
+    # 只认按 token 连续存的池子（hnd）、不是 fp8；返回 None 才走「压实 + hc_sparse_decode」
+    sd_src = open(os.path.join(FILES, "srt/layers/hc_sparse_decode.py"), encoding="utf-8").read()
+    i_fp = bk_src.index("    def _forward_paged_attention(")
+    i_pc = bk_src.index("hc_sparse_decode_paged(", i_fp)
+    i_cc = bk_src.index("        self._compact_qsa_kv(", i_fp)
+    check("解码的稀疏注意力直接取数：开关 SGLANG_HC_SPARSE_DECODE_FUSED 默认开（true）；后端 _forward_paged_attention 在压实之前调 hc_sparse_decode_paged，"
+          "条件是 HIP + 池子按 token 连续存 + 不是 fp8，返回 None 才走「压实 + hc_sparse_decode」",
+          'FUSED_ENABLED = get_bool_env_var("SGLANG_HC_SPARSE_DECODE_FUSED", "true")' in sd_src
+          and "def _dec_partial_paged(" in sd_src and "def hc_sparse_decode_paged(" in sd_src
+          and "        if not FUSED_ENABLED:\n            return None\n" in sd_src
+          and "import hc_sparse_decode, hc_sparse_decode_paged\n" in bk_src and bk_src.count("hc_sparse_decode_paged(") == 1
+          and i_pc < i_cc and 'if is_hip() and layout == "hnd" and not is_fp8_kv_dtype(k_buffer.dtype):' in bk_src[i_fp:i_pc]
+          and "if hc_output is not None:\n                return hc_output.reshape(q.shape[0], -1)" in bk_src[i_pc:i_cc]
+          and "self.req_to_token_pool.req_to_token,\n" in bk_src[i_pc:i_cc] and "metadata.row_req_pool_indices\n" in bk_src[i_pc:i_cc])
+
     section("A. 干净的镜像：体检 → apply → 幂等 → status → revert")
     site, root = make_tree()
     rc, out = run("preflight", "--static-only", "--sglang-root", root)

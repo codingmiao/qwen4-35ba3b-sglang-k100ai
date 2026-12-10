@@ -14,6 +14,9 @@
   5) 参考：图里的 GPU 耗时，对原内核（满 2051 个 key，和只有 100 / 1000 个有效 key 的短上下文）。
   6) 解码取 K/V 之前的压实：池子开 SGLANG_USE_HND_KVCACHE（K、V 都按 token 连续）时走包里的入口，对镜像默认排布下的压实和 torch 逐位相同；
      两种排布各只编一份（批大小、长度不另编；请求下标 int64 / int32 各算一份）；参考：图里每层的耗时（位置→槽位是打乱的，比服务里慢好几倍，只用来看相对大小）。
+  7) 池子按 token 连续存时，注意力内核直接按页表取数（hc_sparse_decode_paged，省掉压实）：和「压实 + hc_sparse_decode」逐位相同、对 fp32 的参考在容差里；
+     位置→槽位连续 / 打乱、请求下标 int64 / int32、长短不齐、中间夹 -1、cuda graph 重放；不该接的情形返回 None；开关 SGLANG_HC_SPARSE_DECODE_FUSED 默认开；
+     只按分段数各编一份；接线；参考：图里每层的耗时。
 
 容器内跑；--expect-sha 是 files/srt/layers/hc_sparse_decode.py 的 sha256，用来确认加载的是包里这一份：
     PYTHONPATH=<overlay> python3 hc_sparse_decode_test.py --expect-sha <hc_sparse_decode.py 的 sha256> --expect-sha-qsa <qsa/sparse_attn.py 的 sha256>
@@ -421,6 +424,173 @@ def main():
         t_t = gput1(lambda: qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE))
         print(f"  参考（位置→槽位是打乱的，比服务里慢好几倍；服务里见剖析）：64k 上下文、B={B}，图里每层："
               f"V 按维度存（镜像默认）{t_d:.1f} us，V 按 token 存 {t_t:.1f} us", flush=True)
+
+    # 7) 注意力内核直接按页表取数（hc_sparse_decode_paged；后端在压实之前调，只认按 token 连续存的池子）
+    print("7) 注意力内核直接取数（hc_sparse_decode_paged）", flush=True)
+    check(hasattr(hsd, "hc_sparse_decode_paged") and hsd.FUSED_ENABLED, "hc_sparse_decode.py 里有 hc_sparse_decode_paged，开关默认开")
+    i_p = bsrc.index("    def _forward_paged_attention(")
+    i_call = bsrc.index("hc_sparse_decode_paged(", i_p)
+    i_comp = bsrc.index("        self._compact_qsa_kv(", i_p)
+    cond = bsrc[i_p:i_call]
+    check(i_call < i_comp and 'if is_hip() and layout == "hnd" and not is_fp8_kv_dtype(k_buffer.dtype):' in cond
+          and bsrc[i_p:i_comp].count("hc_sparse_decode_paged(") == 1,
+          "后端 _forward_paged_attention 里排在压实前面调，条件带 is_hip、hnd 排布、不是 fp8")
+    fp = lambda *a: hsd.hc_sparse_decode_paged(*a)
+
+    def packed(q, pk, pv, counts, cu_k):
+        return hsd.hc_sparse_decode(q, pk, pv, cu_k, counts, scale, TOPK)
+
+    def seq_mapping(r2t_):
+        """服务里刚分配出来的样子：第 r 条请求的上下文占一段连续的槽位（页也是连续的）；池子只有 PAGES 页，放不下的绕回来。"""
+        nreq, ctx = r2t_.shape
+        return ((torch.arange(nreq * ctx, device=dev).reshape(nreq, ctx) + PAGE) % (PAGES * PAGE - PAGE)).to(torch.int32)
+
+    def nvar_paged():
+        n = 0
+        for v in hsd._dec_partial_paged.device_caches.values():
+            d = v[0] if isinstance(v, tuple) and v and hasattr(v[0], "__len__") else v
+            n += len(d)
+        return n
+
+    def ref32(q, k, v_t, r2t, reqi, idx, seq, counts):
+        """fp32 的参考：按位置 -> 槽位取 K/V，只用有效个数以内、位置合法的那几个。"""
+        B = q.shape[0]
+        ref = torch.zeros(B, HKV * GROUP, D, device=dev)
+        rq, ix, ck = reqi.long().cpu(), idx.long().cpu(), counts.cpu().tolist()
+        for b in range(B):
+            pos = ix[b, : ck[b]]
+            pos = pos[(pos >= 0) & (pos < int(seq[b]))]
+            slot = r2t[rq[b].item()][pos.cpu()].long()
+            pg, off = (slot // PAGE).cpu(), (slot % PAGE).cpu()
+            kk, vv = k[pg, 0, off, :].float(), v_t[pg, 0, off, :].float()
+            ref[b] = torch.softmax((q[b].float() * scale) @ kk.T, -1) @ vv
+        return ref
+
+    n0 = nvar_paged()
+    nvar_by_dtype = {}
+    for req_dtype in (torch.int64, torch.int32):
+        for mode in ("打乱", "连续"):
+            for B, lens in ((1, [TOPK]), (2, [TOPK, 100]), (4, [TOPK, 2050, 7, 1000]), (6, [2050, 0, 7, 1000, TOPK, 33]), (16, [TOPK, 0] * 8)):
+                k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(B, list(lens), req_dtype)
+                if mode == "连续":
+                    r2t = seq_mapping(r2t)
+                counts = cu_k[1:] - cu_k[:-1]
+                q = torch.randn((B, HKV * GROUP, D), device=dev, generator=g2).to(torch.bfloat16)
+                qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE)
+                old = packed(q, pk, pv, counts, cu_k)
+                new = fp(q, k, v_t, r2t, reqi, idx, seq, counts, scale, TOPK)
+                torch.cuda.synchronize()
+                ref = ref32(q, k, v_t, r2t, reqi, idx, seq, counts)
+                ok, dmax = close(new, old)
+                ok2, dmax2 = close(new, ref)
+                check(ok and ok2 and torch.equal(new, old),
+                      f"位置→槽位{mode}、req 下标 {str(req_dtype).replace('torch.', '')}、B={B}、每条 {list(lens)}："
+                      f"{'和「压实 + hc_sparse_decode」逐位相同' if torch.equal(new, old) else '和「压实 + hc_sparse_decode」的结果不同！'}"
+                      f"{'、对 fp32 的参考在容差里' if ok2 else '、对 fp32 的参考超差！'}（最大差 {dmax2:.2e}）")
+        nvar_by_dtype[req_dtype] = nvar_paged()
+    want_variants = len({(hsd.decode_config(B, HKV, TOPK, GROUP, D)[0], hsd.decode_config(B, HKV, TOPK, GROUP, D)[1]) for B in (1, 2, 4, 6, 16)})
+    d64, d32 = nvar_by_dtype[torch.int64] - n0, nvar_by_dtype[torch.int32] - nvar_by_dtype[torch.int64]
+    check(d64 == want_variants and d32 == want_variants,
+          f"编译出来的份数：批 1 / 2 / 4 / 6 / 16、两种映射，请求下标 int64 新编 {d64} 份、int32 新编 {d32} 份"
+          f"（都是 {want_variants} 份：只按分段数分，批大小、长度、映射不另编；请求下标的 dtype 是指针类型、各编各的。服务里是固定的一种，都在抓解码图的时候编好）")
+
+    k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(4, [TOPK] * 4, torch.int32)
+    counts = cu_k[1:] - cu_k[:-1]
+    q = torch.randn((4, HKV * GROUP, D), device=dev, generator=g2).to(torch.bfloat16)
+    idx2 = idx.clone()
+    idx2[1, 100:110] = -1  # 有效个数没变，中间夹着 10 个 -1
+    new = fp(q, k, v_t, r2t, reqi, idx2, seq, counts, scale, TOPK)
+    qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx2, seq, cu_k, pk, pv, 4, TOPK, PAGE)
+    torch.cuda.synchronize()
+    old1 = packed(q, pk, pv, counts, cu_k)
+    ok1, dmax1 = close(new, ref32(q, k, v_t, r2t, reqi, idx2, seq, counts))
+    # 压实内核对 -1 那几列不写（缓冲区里留着上一轮的数据），原路径这种情形下会读到旧数据；新内核按无效 key 处理，对得上参考。
+    # 服务里不会出现（第 23 条以后 top-k 的 -1 都在行尾、有效个数就是不为 -1 的个数），这一项只保证新内核不读补位的位置。
+    check(ok1,
+          f"有效个数以内夹着 -1（补位的位置）：这些位置不取，对 fp32 的参考在容差里（最大差 {dmax1:.2e}）；"
+          f"这一项{'和' if torch.equal(new, old1) else '不'}和原路径逐位相同（原路径这一项{'也' if torch.equal(new, old1) else '读到了缓冲区里的旧数据、'}不比）")
+
+    # cuda graph：抓图以后只改缓冲区里的内容（长度、下标）再重放
+    k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(8, [TOPK] * 8, torch.int32)
+    counts = cu_k[1:] - cu_k[:-1]
+    q = torch.randn((8, HKV * GROUP, D), device=dev, generator=g2).to(torch.bfloat16)
+    out = torch.empty_like(q)
+
+    def cap7():
+        out.copy_(fp(q, k, v_t, r2t, reqi, idx, seq, counts, scale, TOPK))
+
+    cap7()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        cap7()
+    cg7 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(cg7):
+        cap7()
+    ok = True
+    for lens in ([TOPK] * 8, [100, 0, 2050, 7, 1000, 33, 1, TOPK], [TOPK] * 8):
+        # 池子、页表不动（图里记的是它们的地址），只换缓冲区里的长度、下标、请求下标
+        _, _, _, _, reqi2, idx2, _, cu_k2, _, _ = pool_case(8, lens, torch.int32)
+        counts.copy_(cu_k2[1:] - cu_k2[:-1])
+        cu_k.copy_(cu_k2)
+        idx.copy_(idx2)
+        reqi.copy_(reqi2)
+        cg7.replay()
+        qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, 8, TOPK, PAGE)
+        torch.cuda.synchronize()
+        ok &= torch.equal(out, packed(q, pk, pv, counts, cu_k))
+    check(ok, "cuda graph：抓图后只改缓冲区里的长度、下标再重放，三组长度都和原路径逐位相同")
+    del cg7
+
+    def fb7(tag, **kw):
+        args = dict(q=q, k=k, v=v_t, r2t=r2t, reqi=reqi, idx=idx, seq=seq, counts=counts)
+        args.update(kw)
+        r = hsd.hc_sparse_decode_paged(args["q"], args["k"], args["v"], args["r2t"], args["reqi"], args["idx"], args["seq"],
+                                       args["counts"], scale, TOPK)
+        check(r is None, f"{tag}：返回 None")
+        return r
+
+    fb7("V 按维度存（镜像默认的排布）", v=v_d)
+    fb7("q 不连续", q=q.transpose(0, 1))
+    fb7("K 是 fp32", k=k.float())
+    fb7("topk 下标不是 int32", idx=idx.long())
+    fb7("topk 下标的列数和 topk 对不上", idx=idx[:, :2000].contiguous())
+    fb7("请求下标的个数和批对不上", reqi=reqi[:4])
+    fb7("valid_counts 不是 int32", counts=counts.to(torch.int64))
+    fb7("一组 32 个 q 头（超过 16）", q=torch.randn(8, HKV * 32, D, device=dev, generator=g2).to(torch.bfloat16))
+    saved_f = hsd.FUSED_ENABLED
+    hsd.FUSED_ENABLED = False
+    try:
+        check(fp(q, k, v_t, r2t, reqi, idx, seq, counts, scale, TOPK) is None, "开关关掉（进程内改）：返回 None")
+    finally:
+        hsd.FUSED_ENABLED = saved_f
+    code7 = ("import sglang.srt.layers.hc_sparse_decode as m; "
+             "f = lambda: m.hc_sparse_decode_paged(None, None, None, None, None, None, None, None, 1.0, 2051); "
+             "print(m.FUSED_ENABLED, f())")
+    for val, wantv in (("0", "False None"), ("1", "True None"), (None, "True None")):
+        env = dict(os.environ, PYTHONWARNINGS="ignore")
+        env.pop("SGLANG_HC_SPARSE_DECODE_FUSED", None)
+        if val is not None:
+            env["SGLANG_HC_SPARSE_DECODE_FUSED"] = val
+        p7 = subprocess.run([sys.executable, "-c", code7], env=env, capture_output=True, text=True, timeout=600)
+        tag = "没设" if val is None else f"={val}"
+        check(p7.returncode == 0 and p7.stdout.strip().endswith(wantv),
+              f"SGLANG_HC_SPARSE_DECODE_FUSED{tag} 的子进程：开关{'关' if wantv.startswith('False') else '开'}，返回 {wantv.split()[1]}")
+
+    # 参考：图里每层的耗时。映射像服务里刚分配的样子（连续的槽位），批 1 / 4 / 8 / 16、每条满 2051 个 key
+    print("  参考（64k 上下文，位置→槽位是连续的；去留按服务里的 A/B）", flush=True)
+    for B in (1, 4, 8, 16):
+        k, v_d, v_t, r2t, reqi, idx, seq, cu_k, pk, pv = pool_case(B, [TOPK] * B, torch.int32)
+        r2t = seq_mapping(r2t)
+        counts = cu_k[1:] - cu_k[:-1]
+        q = torch.randn((B, HKV * GROUP, D), device=dev, generator=g2).to(torch.bfloat16)
+
+        def old7():
+            qsa.qwen_sparse_kv_compact_hnd_triton(k, v_t, r2t, reqi, idx, seq, cu_k, pk, pv, B, TOPK, PAGE)
+            hsd.hc_sparse_decode(q, pk, pv, cu_k, counts, scale, TOPK)
+
+        t_o = gput1(old7)
+        t_n = gput1(lambda: fp(q, k, v_t, r2t, reqi, idx, seq, counts, scale, TOPK))
+        print(f"    B={B}：压实 + 注意力 {t_o:.1f} us，直接取数 {t_n:.1f} us（差 {t_n - t_o:+.1f}）", flush=True)
 
     print("结果：", "FAIL" if failed else "全部通过")
     return 1 if failed else 0

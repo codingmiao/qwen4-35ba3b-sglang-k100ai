@@ -239,3 +239,143 @@ def hc_sparse_decode(q, packed_k, packed_v, cu_seqlens_k, valid_counts, scale, t
     except Exception:  # 内核启动不了也不能让服务挂：退回原路径
         logger.warning("hc_sparse_decode 出错，这一步走原路径", exc_info=True)
         return None
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# 直接取数的版本（第 26 条）：key 不先压实到一块连续的缓冲区，_dec_partial 按页表自己取（只在池子按 token 连续存时用）
+# ----------------------------------------------------------------------------------------------------------------
+FUSED_ENABLED = get_bool_env_var("SGLANG_HC_SPARSE_DECODE_FUSED", "true")
+
+
+@triton.jit
+def _dec_partial_paged(q, k, v, pm, pl, pacc, ti, r2t, req_idx, seq_lens, counts, scale,
+                       sk, ti_stride, req_stride, topk,
+                       HKV: tl.constexpr, GROUP: tl.constexpr, D: tl.constexpr,
+                       NSEG: tl.constexpr, CHUNK: tl.constexpr, BLOCK_N: tl.constexpr):
+    """_dec_partial 的直接取数版，算法和分段规则都一样，只差 key 从哪来：第 b 条请求的第 pos 个 key 是
+    ti[b * ti_stride + pos]（token 在这条请求里的位置），经 req_to_token[req_idx[b], 位置] 换成池子里的槽位。
+    位置不在 [0, seq_lens[b]) 里的（补位的 -1）按无效 key 处理，和压实内核的判法相同。"""
+    pid = tl.program_id(0)
+    sp = tl.program_id(1)
+    b = pid // HKV
+    g = pid % HKV
+    n = tl.minimum(tl.load(counts + b), topk)
+    start = sp * CHUNK
+    if start < n:
+        length = tl.load(seq_lens + b)
+        row = r2t + tl.load(req_idx + b).to(tl.int64) * req_stride
+        ti_row = ti + b * ti_stride
+        offs_h = tl.arange(0, 16)
+        offs_d = tl.arange(0, D)
+        qv = tl.load(q + b * (HKV * GROUP * D) + (g * GROUP + offs_h[:, None]) * D + offs_d[None, :],
+                     mask=(offs_h < GROUP)[:, None], other=0.0)
+        qv = (qv * scale * LOG2E).to(qv.dtype)
+        offs_n = tl.arange(0, BLOCK_N)
+        mx = tl.full([16], NEGINF, tl.float32)
+        ln = tl.zeros([16], tl.float32)
+        acc = tl.zeros([16, D], tl.float32)
+        ne = tl.minimum(n, start + CHUNK)
+        nb = (ne - start + BLOCK_N - 1) // BLOCK_N
+        for i in range(0, nb * BLOCK_N, BLOCK_N):
+            pos = start + i + offs_n
+            valid = pos < ne
+            lt = tl.load(ti_row + pos, mask=valid, other=-1)
+            valid = valid & (lt >= 0) & (lt < length)
+            slot = tl.load(row + tl.where(valid, lt, 0), mask=valid, other=0).to(tl.int64)
+            keys = tl.load(k + g * sk + slot[None, :] * D + offs_d[:, None], mask=valid[None, :], other=0.0)
+            values = tl.load(v + g * sk + slot[:, None] * D + offs_d[None, :], mask=valid[:, None], other=0.0)
+            sc = tl.dot(qv, keys)
+            sc = tl.where(valid[None, :], sc, NEGINF)
+            nmx = tl.maximum(mx, tl.max(sc, 1))
+            alpha = tl.math.exp2(mx - nmx)
+            p = tl.math.exp2(sc - nmx[:, None])
+            acc = tl.dot(p.to(values.dtype), values, acc * alpha[:, None])
+            ln = ln * alpha + tl.sum(p, 1)
+            mx = nmx
+        idx = (pid * NSEG + sp).to(tl.int64)
+        tl.store(pm + idx * 16 + offs_h, mx)
+        tl.store(pl + idx * 16 + offs_h, ln)
+        rowh = tl.minimum(offs_h, GROUP - 1)
+        tl.store(pacc + idx * GROUP * D + rowh[:, None] * D + offs_d[None, :], acc, mask=(offs_h < GROUP)[:, None])
+
+
+def hc_sparse_decode_paged(q, k_buffer, v_buffer, req_to_token, req_indices, topk_indices,
+                           sequence_lens, valid_counts, scale, topk: int):
+    """解码一步的稀疏注意力，key 直接从 K/V 池子里取（省掉压实那一步）。返回 [B, H, D]（和 q 同形状、同 dtype、连续）；
+    不适用返回 None（调用方走「压实 + hc_sparse_decode」）。
+
+    只认池子按 token 连续存的排布（SGLANG_USE_HND_KVCACHE）：K、V 都是 [页, KV 头, 页内位置, 维]，一个 token 的一行是连续的。
+    q：[B, H, D]；req_to_token：[请求数, 上下文长度]，int32 / int64；req_indices：[B]；topk_indices：[B, topk] int32；
+    sequence_lens / valid_counts：[B] int32。K/V 是 fp8 的不接（压实时要带着反量化的系数）。"""
+    try:
+        if not FUSED_ENABLED:
+            return None
+        if (
+            q.dim() != 3
+            or not q.is_contiguous()
+            or q.dtype not in (torch.bfloat16, torch.float16)
+            or not q.is_cuda
+        ):
+            return None
+        batch, heads, head_dim = q.shape
+        if k_buffer.dim() != 4 or v_buffer.shape != k_buffer.shape:
+            return None
+        if k_buffer.dtype != q.dtype or v_buffer.dtype != q.dtype:
+            return None
+        hkv = k_buffer.shape[1]
+        if k_buffer.shape[3] != head_dim:
+            return None
+        # 一个 token 的一行要连续，行之间等距：地址 = 槽位 * 维 + 头 * 步长
+        if k_buffer.stride(3) != 1 or v_buffer.stride(3) != 1:
+            return None
+        if k_buffer.stride(2) != head_dim or v_buffer.stride(2) != head_dim:
+            return None
+        sk = k_buffer.stride(1)
+        if sk <= 0 or k_buffer.stride(0) != hkv * sk or v_buffer.stride(0) != hkv * sk or v_buffer.stride(1) != sk:
+            return None
+        if req_to_token.dim() != 2 or req_to_token.stride(1) != 1 or req_to_token.dtype not in (torch.int32, torch.int64):
+            return None
+        if req_to_token.stride(0) <= 0 or req_indices.dim() != 1 or req_indices.shape[0] != batch:
+            return None
+        if topk_indices.dim() != 2 or topk_indices.shape[0] != batch or topk_indices.shape[1] != topk:
+            return None
+        if topk_indices.dtype != torch.int32 or topk_indices.stride(1) != 1 or topk_indices.stride(0) <= 0:
+            return None
+        if sequence_lens.dtype != torch.int32 or valid_counts.dtype != torch.int32:
+            return None
+        if sequence_lens.dim() != 1 or valid_counts.shape[0] != batch or sequence_lens.shape[0] < batch:
+            return None
+        if heads % hkv:
+            return None
+        cfg = decode_config(batch, hkv, int(topk), heads // hkv, head_dim)
+        if cfg is None:
+            return None
+        nseg, chunk, block_n, stages, r, nc, dc, nsplit = cfg
+        group = heads // hkv
+        nprog = batch * hkv * nseg
+        dev = q.device
+        pm = torch.empty((nprog * 16,), dtype=torch.float32, device=dev)
+        pl = torch.empty((nprog * 16,), dtype=torch.float32, device=dev)
+        pacc = torch.empty((nprog * group * head_dim,), dtype=torch.float32, device=dev)
+        out = torch.empty_like(q)
+        _dec_partial_paged[(batch * hkv, nseg)](
+            q, k_buffer, v_buffer, pm, pl, pacc, topk_indices, req_to_token, req_indices, sequence_lens, valid_counts,
+            float(scale), sk, topk_indices.stride(0), req_to_token.stride(0), int(topk),
+            HKV=hkv, GROUP=group, D=head_dim, NSEG=nseg, CHUNK=chunk, BLOCK_N=block_n,
+            num_warps=4, num_stages=stages,
+        )
+        combine_warps = 4 if nc == 1 or batch * hkv < 4 else 2
+        _dec_combine[(batch * hkv, nc)](
+            pm, pl, pacc, out, valid_counts, int(topk),
+            NH=heads, HKV=hkv, GROUP=group, R=r, D=head_dim, DC=dc, NC=nc, NSPLIT=nsplit, NSEG=nseg, CHUNK=chunk,
+            num_warps=combine_warps, num_stages=1,
+        )
+        global _LOGGED
+        if not _LOGGED:
+            _LOGGED = True
+            logger.info("hc_sparse_decode：第一次用上（直接取数，批 %d，KV 头 %d，每组 %d 个 q 头，head_dim %d，topk %d，分 %d 段）",
+                        batch, hkv, group, head_dim, topk, nseg)
+        return out
+    except Exception:  # 内核启动不了也不能让服务挂：退回原路径
+        logger.warning("hc_sparse_decode_paged 出错，这一步走原路径", exc_info=True)
+        return None
